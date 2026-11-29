@@ -623,11 +623,16 @@
     publish('state', { ...gstate(), order: ids });
   }
 
-  function kick(pid) {
+  // confirmed — уже подтвердили на карточке в игре (там своё «Да / Нет», без confirm()).
+  function kick(pid, confirmed = false) {
     const p = pById(pid);
     if (!p || !amHost() || pid === me()) return;
-    if (!confirm(`Удалить «${p.name}» из лобби?`)) return;
+    if (!confirmed && !confirm(`Удалить «${p.name}» из лобби?`)) return;
+    // Удаляем того, чей сейчас ход, — ход сразу уходит следующему, а не повисает.
+    const next = gstate().phase === 'game' && turnPid() === pid ? nextTurnPid() : undefined;
     publish('p/' + pid, { id: pid, name: p.name, joinedAt: p.joinedAt, left: true, kicked: true });
+    if (next !== undefined) publish('turn', { round: gstate().round, pid: next === pid ? null : next });
+    toast(`«${p.name}» удалён(а) из игры`);
   }
 
   function startRound() {
@@ -752,7 +757,7 @@
     mode: (el) => setMode(el.dataset.mode),
     up: (el) => movePlayer(el.dataset.pid, -1),
     down: (el) => movePlayer(el.dataset.pid, 1),
-    kick: (el) => kick(el.dataset.pid),
+    kick: (el) => kick(el.dataset.pid, !!el.dataset.sure),
     start: startRound,
     lobby: toLobby,
     word: submitWord,
@@ -1034,12 +1039,14 @@
     }
 
     // Думает дольше 10 с — у остальных на его карточке появляется 🍅 (показывает tickThink).
-    if (!isMe && t === p.id && !s && !filling) {
+    if (!isMe && amHost() && asking('kick', p.id)) {
+      acts = askBtn({ act: 'kick', pid: p.id, cls: 'small danger', q: `Удалить «${esc(p.name)}» из игры?`, yes: 'Удалить' });
+    } else if (!isMe && t === p.id && !s && !filling) {
       acts = `<button class="small tomato-btn" data-act="tomato" data-pid="${p.id}" data-since="${thinkSince()}" title="Бросить помидор" hidden>🍅 Бросить</button>` + acts;
     }
     return `
       <div class="pcard ${isMe ? 'me' : ''} ${t === p.id ? 'turn' : ''} ${s ? 'done' : ''}" data-pid="${p.id}">
-        <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span><span class="nm">${esc(p.name)}</span>${isMe ? '<span class="muted small">(ты)</span>' : ''}${t === p.id ? ' 🎤' : ''}${tomBadge(p.id)}</div>
+        <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span><span class="nm">${esc(p.name)}</span>${isMe ? '<span class="muted small">(ты)</span>' : ''}${t === p.id ? ' 🎤' : ''}${tomBadge(p.id)}${!isMe && amHost() ? `<button class="icon kick-x" data-act="kick" data-pid="${p.id}" data-ask="1" title="Удалить из игры" aria-label="Удалить из игры">✕</button>` : ''}</div>
         ${sticky}
         ${meta ? `<div class="meta">${meta}</div>` : ''}
         ${acts ? `<div class="acts">${acts}</div>` : ''}

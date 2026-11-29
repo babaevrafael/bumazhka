@@ -283,3 +283,6 @@ button.tomato-btn {
 @keyframes splatscreen { 0% { opacity: 0; } 8% { opacity: 1; } 75% { opacity: 1; } 100% { opacity: 0; } }
 @keyframes splatbig { from { transform: scale(.2) rotate(-30deg); } to { transform: scale(1) rotate(0); } }
 @media (prefers-reduced-motion: reduce) { button.tomato-btn, .splat-screen .big { animation: none; } }
+.pcard .head .kick-x { margin-left: auto; padding: 2px 7px; min-width: 0; font-size: 13px; color: var(--muted); border-color: transparent; background: transparent; }
+.pcard .head .tom + .kick-x { margin-left: 2px; }
+.pcard .head .kick-x:hover { color: var(--bad); border-color: var(--line); }
