@@ -234,3 +234,18 @@ button.pass-host { width: 100%; padding: 12px; font-weight: 650; border: 2px sol
 
 .dupwarn { color: var(--warn); font-weight: 650; font-size: 13px; margin-top: 2px; }
 .task .dupwarn, section .dupwarn { font-size: 15px; }
+
+/* подтверждение на кнопке: «вопрос + Да / Нет» */
+.ask { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.ask-q { font-weight: 650; font-size: 15px; }
+.pcard .ask-q { font-size: 13px; }
+.ask-btns { display: flex; gap: 6px; }
+.ask-btns .yes { flex: 1 1 auto; }
+.ask-btns .no { flex: 0 0 auto; }
+.turncard.mine .ask-q { font-size: 17px; }
+.turncard.mine .ask-btns .no { color: #fff; border-color: rgba(255,255,255,.6); padding: 12px 18px; }
+@media (max-width: 440px) {
+  .top { gap: 6px; }
+  .net .lbl { display: none; }
+  .code-btn { padding: 8px 10px; }
+}

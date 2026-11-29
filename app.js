@@ -20,6 +20,10 @@
   const HEARTBEAT_MS = 15000;
   const ONLINE_MS = 45000;          // зелёный — в сети
   const ACTIVE_MS = 10 * 60000;     // жёлтый — телефон уснул, но игрок в игре
+  const HOST_GRACE_MS = 2 * 60000;  // столько ждём уснувшего хоста, прежде чем передать корону
+  const KEEPALIVE_S = 10;           // мёртвый сокет mqtt.js заметит за ~15 с
+  const STALE_MS = 20000;           // от брокера ни пакета дольше — соединение считаем мёртвым
+  const ASK_MS = 5000;              // сколько висит «Точно?» на кнопке
   const EXPIRY_S = 3 * 24 * 3600;   // брокер забудет лобби через 3 дня
   const CODE_ABC = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const MODES = [
@@ -43,12 +47,30 @@
   let conn = null;
   let store = {};
   const drafts = {};
-  const ui = { screen: 'start', tab: 'create', error: '', busy: false, editingWord: false, filling: null, wordError: '' };
+  const ui = { screen: 'start', tab: 'create', error: '', busy: false, editingWord: false, filling: null, wordError: '', ask: null };
   let timers = [];
   let lastTurn = null;
+  // Когда мы последний раз слышали игрока — по НАШИМ часам. Метке ts из сообщения
+  // верить нельзя: часы на телефонах расходятся на десятки секунд, и игрок с
+  // отстающими часами мигал бы «отошёл» у всех.
+  let seen = {};
 
   // ---------- utils ----------
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Периодический таймер из worker'а. В фоновой вкладке Chrome через 5 минут тормозит
+  // обычные setInterval до раза в минуту — пульс не успевал, и игрок у всех «отходил».
+  // Сообщения от worker'а так не тормозятся (mqtt.js делает так же для keepalive).
+  function every(ms, fn) {
+    try {
+      const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${ms})`], { type: 'text/javascript' }));
+      const w = new Worker(url);
+      w.onmessage = fn;
+      return () => { w.terminate(); URL.revokeObjectURL(url); };
+    } catch {
+      const id = setInterval(fn, ms);
+      return () => clearInterval(id);
+    }
+  }
   function rnd(n) { return crypto.getRandomValues(new Uint8Array(n)); }
   function uid(n = 10) { return Array.from(rnd(n), (b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join(''); }
   function genCode() { return Array.from(rnd(5), (b) => CODE_ABC[b % CODE_ABC.length]).join(''); }
@@ -68,6 +90,19 @@
       $toast.classList.remove('show');
       setTimeout(() => { if (!$toast.classList.contains('show')) $toast.textContent = ''; }, 300);
     }, 2600);
+  }
+
+  // Пока идёт игра, не даём экрану погаснуть: уснувший телефон теряет связь,
+  // пропускает ход и у остальных выглядит «отошёл».
+  let wakeLock = null;
+  async function keepAwake() {
+    if (!('wakeLock' in navigator) || document.visibilityState !== 'visible' || !conn || !conn.joined) return;
+    if (wakeLock && !wakeLock.released) return;
+    try { wakeLock = await navigator.wakeLock.request('screen'); } catch {}
+  }
+  function releaseWake() {
+    try { if (wakeLock) wakeLock.release(); } catch {}
+    wakeLock = null;
   }
 
   // ---------- crypto ----------
@@ -91,13 +126,18 @@
 
   // ---------- network ----------
   function connect(code, key, base) {
-    const c = { code, key, base, clients: [], good: 0, bad: 0, subs: 0, live: new Set(), joined: false, waiters: [] };
+    const c = { code, key, base, clients: [], rx: [], good: 0, bad: 0, subs: 0, live: new Set(), joined: false, waiters: [] };
     BROKERS.forEach((url, i) => {
       let cl;
       try {
-        cl = mqtt.connect(url, { protocolVersion: 5, clean: true, reconnectPeriod: 3000, connectTimeout: 10000, keepalive: 30, clientId: 'bmzk_' + uid(14) });
+        // resubscribe: false — подписываемся сами в 'connect', иначе после переподключения
+        // подписка уходит дважды и все retained-сообщения приходят по два раза.
+        cl = mqtt.connect(url, { protocolVersion: 5, clean: true, resubscribe: false, reconnectPeriod: 1000, connectTimeout: 8000, keepalive: KEEPALIVE_S, clientId: 'bmzk_' + uid(14) });
       } catch { return; }
+      c.rx[i] = Date.now();
+      cl.on('packetreceive', () => { c.rx[i] = Date.now(); });
       cl.on('connect', () => {
+        c.rx[i] = Date.now();
         c.live.add(i);
         cl.subscribe(base + '/#', { qos: 1 }, (err) => {
           if (err) return;
@@ -111,10 +151,28 @@
       cl.on('close', down);
       cl.on('offline', down);
       cl.on('error', () => {});
-      cl.on('message', (topic, payload) => onMessage(c, topic, payload));
-      c.clients.push(cl);
+      cl.on('message', (topic, payload, packet) => onMessage(c, topic, payload, packet));
+      c.clients[i] = cl;
     });
     return c;
+  }
+  // Телефон уснул / сменилась сеть: сокет «открыт», но мёртв — mqtt.js узнает об этом
+  // только по таймауту keepalive, а таймеры спящей вкладки не тикают. Поэтому при
+  // возврате на вкладку и раз в 5 с сами проверяем, когда брокер последний раз отвечал,
+  // и рвём молчащее соединение сразу (очередь неотправленных сообщений сохраняется).
+  function checkLinks(resumed = false) {
+    const c = conn;
+    if (!c) return;
+    const now = Date.now();
+    c.clients.forEach((cl, i) => {
+      if (!cl) return;
+      const silent = now - (c.rx[i] || 0);
+      if (cl.connected && silent > (resumed ? KEEPALIVE_S * 1000 * 1.2 : STALE_MS)) {
+        c.live.delete(i);
+        try { cl.onKeepaliveTimeout(); } catch { try { cl.stream && cl.stream.destroy(); } catch {} }
+        scheduleRender();
+      }
+    });
   }
   function waitSub(c, ms) {
     return new Promise((res) => {
@@ -123,11 +181,25 @@
       c.waiters.push(() => { clearTimeout(t); res(true); });
     });
   }
+  // Ждём retained-сообщения лобби: пока идут — ждём, как стихли на 0,5 с — готово.
+  // Медленный брокер может отдать их через несколько секунд, фиксированной паузы мало.
+  async function waitLobby(c, ms) {
+    const t0 = Date.now();
+    let last = -1, quietSince = t0;
+    while (Date.now() - t0 < ms && c === conn) {
+      const n = c.good + c.bad;
+      if (n !== last) { last = n; quietSince = Date.now(); }
+      if (n > 0 && Date.now() - quietSince > 500) return;
+      await sleep(100);
+    }
+  }
   function closeConn() {
     if (conn) conn.clients.forEach((cl) => { try { cl.end(true); } catch {} });
     conn = null;
     store = {};
-    timers.forEach(clearInterval);
+    seen = {};
+    releaseWake();
+    timers.forEach((stop) => stop());
     timers = [];
     lastTurn = null;
   }
@@ -136,7 +208,7 @@
     if (a.ts !== b.ts) return a.ts > b.ts;
     return JSON.stringify(a) > JSON.stringify(b);
   }
-  async function onMessage(c, topic, payload) {
+  async function onMessage(c, topic, payload, packet) {
     if (c !== conn) return;
     const s = payload.toString();
     if (!s) return;
@@ -145,6 +217,13 @@
     if (c !== conn || !data || typeof data.ts !== 'number') return;
     c.good++;
     const k = topic.slice(c.base.length + 1);
+    if (k.startsWith('p/')) {
+      // Живое сообщение — игрок на связи прямо сейчас. Retained (старое, пришло при
+      // подписке) — берём его метку, но не из будущего.
+      const at = packet && packet.retain ? Math.min(Date.now(), data.ts) : Date.now();
+      const pid = k.slice(2);
+      if (!(seen[pid] >= at)) seen[pid] = at;
+    }
     if (!newer(data, store[k])) return;
     store[k] = data;
     onStoreChange(k, data);
@@ -155,6 +234,7 @@
     if (!c) return;
     const msg = { ...data, ts: Math.max(Date.now(), ((store[k] && store[k].ts) || 0) + 1) };
     store[k] = msg;
+    if (k === 'p/' + me()) seen[me()] = Date.now();
     onStoreChange(k, msg);
     scheduleRender();
     const payload = await seal(c.key, msg);
@@ -205,7 +285,7 @@
     return out;
   }
   function pById(id) { const p = store['p/' + id]; return p && !p.left ? { ...p, id } : null; }
-  const age = (p) => Date.now() - p.ts;
+  const age = (p) => Date.now() - (seen[p.id] ?? Math.min(Date.now(), p.ts));
   const isOnline = (p) => age(p) < ONLINE_MS;
   const isActive = (p) => age(p) < ACTIVE_MS;
   const dotClass = (p) => (isOnline(p) ? 'on' : isActive(p) ? 'away' : 'off');
@@ -223,7 +303,8 @@
     const st = gstate();
     const ord = ordered();
     const h = ord.find((p) => p.id === st.hostId);
-    if (h && isOnline(h)) return h.id;
+    // Хост на минутку заблокировал телефон — корону не отбираем, иначе она скачет туда-сюда.
+    if (h && age(h) < HOST_GRACE_MS) return h.id;
     const first = ord.find(isOnline);
     return first ? first.id : h ? h.id : null;
   }
@@ -313,13 +394,19 @@
     const ok = await waitSub(c, 12000);
     if (c !== conn) return;
     if (!ok) { closeConn(); return fail('Нет связи с сервером. Проверь интернет и попробуй ещё раз.'); }
-    await sleep(1500); // ждём retained-сообщения лобби
+    await waitLobby(c, mode === 'create' ? 1500 : 7000);
     if (c !== conn) return;
 
     if (mode === 'create' && (c.good || c.bad) && attempt < 3) return enterRoom('create', genCode(), pass, name, attempt + 1);
     if (mode !== 'create' && !c.good) {
       closeConn();
-      if (mode === 'rejoin') clearSession();
+      if (mode === 'rejoin' && !c.bad && attempt < 1) return enterRoom('rejoin', code, pass, name, attempt + 1);
+      if (mode === 'rejoin') {
+        // Не стираем сессию: связь могла просто подвести. Форма уже заполнена —
+        // «Войти» вернёт игрока под тем же id, со своим словом.
+        ui.tab = 'join'; drafts.code = code; drafts.pass = pass; drafts.name = session.name;
+        if (c.bad) clearSession(); else { session.stale = true; ls.set('bmzk:session', session); }
+      }
       return fail(c.bad ? 'Неверный пароль' : 'Лобби не найдено — проверь код');
     }
 
@@ -331,7 +418,7 @@
       if (mode === 'rejoin') { closeConn(); clearSession(); ui.tab = 'join'; return fail('Хост удалил тебя из лобби.'); }
       pid = uid(10); joinedAt = Date.now();
     }
-    session = { code, pass, pid, name: mode === 'rejoin' ? session.name : name, joinedAt };
+    session = { code, pass, pid, name: mode === 'rejoin' ? session.name : name, joinedAt }; // stale сбрасывается
     ls.set('bmzk:session', session);
     c.joined = true;
     ui.screen = 'room'; ui.busy = false; ui.editingWord = false; ui.filling = null;
@@ -339,8 +426,9 @@
     lastTurn = gstate().phase === 'game' ? turnPid() : null;
     publishPresence(true);
     if (mode === 'create') publish('state', { phase: 'lobby', mode: 'next', round: 0, order: [pid], hostId: pid, assign: {} });
-    timers.push(setInterval(() => publishPresence(), HEARTBEAT_MS));
-    timers.push(setInterval(scheduleRender, 5000));
+    timers.push(every(HEARTBEAT_MS, () => publishPresence()));
+    timers.push(every(5000, () => { checkLinks(); scheduleRender(); }));
+    keepAwake();
     render();
   }
 
@@ -430,11 +518,11 @@
 
   function setResult(pid, result) {
     const p = pById(pid);
-    if (!p) return;
-    if (result === 'guessed' && pid !== me() && !confirm(`${p.name} угадал(а) своё слово?`)) return;
-    if (result === 'gaveup' && !confirm('Точно сдаёшься? Слово откроется.')) return;
+    if (!p || statusOf(pid)) return;
     const wasTurn = turnPid() === pid;
-    publish('s/' + pid, { round: gstate().round, result, at: Date.now(), by: me() });
+    // Часы у всех разные: если я уже вижу чужую отметку, моя — точно позже неё.
+    const at = Math.max(Date.now(), ...players().map((x) => (statusOf(x.id) ? statusOf(x.id).at + 1 : 0)));
+    publish('s/' + pid, { round: gstate().round, result, at, by: me() });
     if (result === 'guessed' && pid === me()) toast('🎉 Угадал(а)!');
     if (wasTurn) passTurn();
   }
@@ -444,17 +532,22 @@
     publish('s/' + pid, { round: gstate().round, result: null, at: 0, by: me() });
   }
 
-  function passTurn() {
+  function nextTurnPid() {
     const ord = ordered();
+    const n = ord.length;
     const cur = turnPid();
-    const start = Math.max(0, ord.findIndex((p) => p.id === cur));
-    for (let step = 1; step <= ord.length; step++) {
-      const p = ord[(start + step) % ord.length];
-      if (inPlay(p.id) && isActive(p) && (p.id !== cur || step === ord.length)) {
-        return publish('turn', { round: gstate().round, pid: p.id });
-      }
+    const start = ord.findIndex((p) => p.id === cur); // -1 → начинаем с первого
+    for (let step = 1; step <= n; step++) {
+      const p = ord[(((start + step) % n) + n) % n];
+      if (inPlay(p.id) && isActive(p) && (p.id !== cur || step === n)) return p.id;
     }
-    publish('turn', { round: gstate().round, pid: null });
+    return null;
+  }
+  // expected — чей ход был на экране, когда нажали. Если ход уже ушёл (кто-то
+  // передал раньше), второй раз не передаём — иначе ход перепрыгивает через игрока.
+  function passTurn(expected) {
+    if (expected !== undefined && (turnPid() || '') !== expected) { toast('Ход уже перешёл'); render(); return; }
+    publish('turn', { round: gstate().round, pid: nextTurnPid() });
   }
 
   // ---------- theme ----------
@@ -501,13 +594,26 @@
     guessed: (el) => setResult(el.dataset.pid, 'guessed'),
     giveup: (el) => setResult(el.dataset.pid, 'gaveup'),
     undo: (el) => undoResult(el.dataset.pid),
-    pass: passTurn,
+    pass: (el) => passTurn(el.dataset.pid || ''),
+    unask: () => { ui.ask = null; render(); },
     clearNotes: () => { if (!confirm('Стереть заметки?')) return; ls.del(notesKey()); const n = document.getElementById('notes'); if (n) n.value = ''; },
   };
   function focusSoon(id) { setTimeout(() => { const el = document.getElementById(id); if (el) el.focus(); }, 30); }
   const notesKey = () => `bmzk:notes:${session && session.code}:${gstate().round}`;
 
   // ---------- views ----------
+  // Кнопка с подтверждением: первый тап превращает её в «вопрос + Да / Нет».
+  const askKey = (act, pid) => act + ':' + (pid || '');
+  const asking = (act, pid) => !!ui.ask && ui.ask.key === askKey(act, pid) && Date.now() < ui.ask.until;
+  function askBtn({ act, pid = '', label, cls = '', q, yes = 'Да' }) {
+    if (asking(act, pid)) {
+      return `<div class="ask"><span class="ask-q">${q}</span><div class="ask-btns">
+        <button class="${cls} yes" data-act="${act}" data-pid="${pid}" data-sure="1">${yes}</button>
+        <button class="ghost no ${cls.includes('small') ? 'small' : ''}" data-act="unask">Нет</button></div></div>`;
+    }
+    return `<button class="${cls}" data-act="${act}" data-pid="${pid}" data-ask="1">${label}</button>`;
+  }
+
   function viewStart() {
     const join = ui.tab === 'join';
     return [['start', `
@@ -542,7 +648,7 @@
       <div class="top">
         <button class="code-btn" data-act="share" title="Пригласить">Лобби <b>${esc(session.code)}</b> <span>🔗</span></button>
         <span class="grow"></span>
-        <span class="net"><span class="dot ${live ? 'on' : 'off'}"></span>${live ? 'онлайн' : 'нет связи…'}</span>
+        <span class="net" title="${live ? 'онлайн' : 'нет связи…'}"><span class="dot ${live ? 'on' : 'off'}"></span><span class="lbl">${live ? 'онлайн' : 'нет связи…'}</span></span>
         ${themeBtn()}
         <button class="ghost small" data-act="leave">Выйти</button>
       </div>`];
@@ -684,15 +790,17 @@
         <section class="card turncard mine">
           <div class="who">🎤 Твой ход!</div>
           <p class="hint">Задавай вопросы. Ответили «нет» — передавай ход.</p>
-          <button class="pass" data-act="pass">Передать ход →</button>
+          ${askBtn({ act: 'pass', pid: t, cls: 'pass', label: 'Передать ход →', q: `Передать ход${nextName()}?`, yes: 'Да, передать' })}
         </section>`];
     }
     return ['turn', `
       <section class="card turncard">
         <div class="who">${tp ? `🎤 Спрашивает: <b>${esc(tp.name)}</b>` : '🎤 Очередь ещё не назначена'}</div>
-        ${amHost() ? `<button class="pass-host" data-act="pass">${tp ? `Передать ход за ${esc(tp.name)} →` : 'Назначить ход'}</button>` : ''}
+        ${amHost() ? askBtn({ act: 'pass', pid: tp ? t : '', cls: 'pass-host', label: tp ? `Передать ход за ${esc(tp.name)} →` : 'Назначить ход', q: tp ? `Забрать ход у ${esc(tp.name)}${nextName()}?` : `Отдать ход${nextName()}?`, yes: 'Да' }) : ''}
       </section>`];
   }
+
+  function nextName() { const n = nextTurnPid(); return n ? ` → ${esc(nameOf(n))}` : ''; }
 
   function viewCard(p, groups) {
     const isMe = p.id === me();
@@ -730,9 +838,10 @@
       const badge = s.result === 'guessed' ? `<span class="badge win">🏆 ${rankOf(p.id)} место</span>` : '<span class="badge">🏳️ сдался(ась)</span>';
       acts = `${badge}${isMe || amHost() ? `<button class="small ghost" data-act="undo" data-pid="${p.id}" title="Отменить">↺</button>` : ''}`;
     } else if (w) {
-      acts = isMe
-        ? `<button class="small ok" data-act="guessed" data-pid="${p.id}">Я угадал!</button><button class="small ghost" data-act="giveup" data-pid="${p.id}">Сдаюсь</button>`
-        : `<button class="small" data-act="guessed" data-pid="${p.id}">✓ Угадал(а)</button>`;
+      if (isMe && asking('giveup', p.id)) acts = askBtn({ act: 'giveup', pid: p.id, cls: 'small', q: 'Сдаёшься? Слово откроется.', yes: 'Сдаюсь' });
+      else if (isMe) acts = askBtn({ act: 'guessed', pid: p.id, cls: 'small ok', label: 'Я угадал!', q: 'Точно угадал(а)? Слово откроется.', yes: 'Да, угадал(а)' })
+        + (asking('guessed', p.id) ? '' : askBtn({ act: 'giveup', pid: p.id, cls: 'small ghost', label: 'Сдаюсь' }));
+      else acts = askBtn({ act: 'guessed', pid: p.id, cls: 'small', label: '✓ Угадал(а)', q: `${esc(p.name)} угадал(а) слово?`, yes: 'Да' });
     } else if (!isMe && setter !== me() && ui.filling !== p.id) {
       acts = `<button class="small" data-act="fill" data-pid="${p.id}">✍️ Загадать</button>`;
     }
@@ -827,8 +936,22 @@
   $app.addEventListener('click', (e) => {
     const el = e.target.closest('[data-act]');
     if (!el || el.disabled || !$app.contains(el)) return;
+    keepAwake();
     const fn = actions[el.dataset.act];
-    if (fn) fn(el);
+    if (!fn) return;
+    if (el.dataset.ask) {
+      const now = Date.now();
+      ui.ask = { key: askKey(el.dataset.act, el.dataset.pid), at: now, until: now + ASK_MS };
+      render();
+      setTimeout(() => { if (ui.ask && Date.now() >= ui.ask.until) { ui.ask = null; render(); } }, ASK_MS + 50);
+      return;
+    }
+    if (el.dataset.sure) {
+      // «Да» появляется на месте кнопки — случайный двойной тап не должен его нажать.
+      if (!ui.ask || Date.now() - ui.ask.at < 400) return;
+      ui.ask = null;
+    }
+    fn(el);
   });
   $app.addEventListener('input', (e) => {
     const el = e.target;
@@ -844,9 +967,18 @@
     const fn = actions[el.dataset.enter];
     if (fn) fn(el);
   });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') { publishPresence(); scheduleRender(); }
-  });
+  function onResume() {
+    if (document.visibilityState !== 'visible') return;
+    checkLinks(true);
+    publishPresence();
+    keepAwake();
+    scheduleRender();
+  }
+  document.addEventListener('visibilitychange', onResume);
+  window.addEventListener('pageshow', onResume);
+  window.addEventListener('focus', onResume);
+  window.addEventListener('online', onResume);
+  document.addEventListener('resume', onResume); // Chrome Android: вкладку разморозили
   window.addEventListener('hashchange', () => {
     if (ui.screen === 'start') { const c = hashCode(); if (c) { ui.tab = 'join'; drafts.code = c; const el = document.getElementById('code'); if (el) el.value = c; render(); } }
   });
@@ -857,10 +989,11 @@
     return;
   }
   const hc = hashCode();
-  if (session && session.code && session.pass && (!hc || hc === session.code)) {
+  if (session && session.code && session.pass && !session.stale && (!hc || hc === session.code)) {
     enterRoom('rejoin', session.code, session.pass, session.name);
   } else {
     if (hc) ui.tab = 'join';
+    if (session && session.stale) { ui.tab = 'join'; drafts.code = hc || session.code; drafts.pass = session.pass; drafts.name = session.name; }
     render();
   }
 })();
