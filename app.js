@@ -618,8 +618,15 @@
   }
   // expected — чей ход был на экране, когда нажали. Если ход уже ушёл (кто-то
   // передал раньше), второй раз не передаём — иначе ход перепрыгивает через игрока.
+  let lastPassAt = 0;
   function passTurn(expected) {
-    if (expected !== undefined && (turnPid() || '') !== expected) { toast('Ход уже перешёл'); render(); return; }
+    if (expected !== undefined) {
+      // Кнопка без подтверждения: после передачи на её месте сразу появляется кнопка
+      // для следующего игрока — двойной тап не должен передать ход дважды.
+      if (Date.now() - lastPassAt < 1000) return;
+      if ((turnPid() || '') !== expected) { toast('Ход уже перешёл'); render(); return; }
+      lastPassAt = Date.now();
+    }
     publish('turn', { round: gstate().round, pid: nextTurnPid() });
   }
 
@@ -880,13 +887,13 @@
         <section class="card turncard mine">
           <div class="who">🎤 Твой ход!</div>
           <p class="hint">Задавай вопросы. Ответили «нет» — передавай ход.</p>
-          ${askBtn({ act: 'pass', pid: t, cls: 'pass', label: 'Передать ход →', q: `Передать ход${nextName()}?`, yes: 'Да, передать' })}
+          <button class="pass" data-act="pass" data-pid="${t}">Передать ход${nextName() || ' →'}</button>
         </section>`];
     }
     return ['turn', `
       <section class="card turncard">
         <div class="who">${tp ? `🎤 Спрашивает: <b>${esc(tp.name)}</b>` : '🎤 Очередь ещё не назначена'}</div>
-        ${amHost() ? askBtn({ act: 'pass', pid: tp ? t : '', cls: 'pass-host', label: tp ? `Передать ход за ${esc(tp.name)} →` : 'Назначить ход', q: tp ? `Забрать ход у ${esc(tp.name)}${nextName()}?` : `Отдать ход${nextName()}?`, yes: 'Да' }) : ''}
+        ${amHost() ? `<button class="pass-host" data-act="pass" data-pid="${tp ? t : ''}">${tp ? `Передать ход за ${esc(tp.name)} →` : 'Назначить ход'}</button>` : ''}
       </section>`];
   }
 
