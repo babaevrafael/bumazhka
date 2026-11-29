@@ -251,3 +251,35 @@ button.pass-host { width: 100%; padding: 12px; font-weight: 650; border: 2px sol
 }
 .device-row { display: flex; justify-content: center; }
 .device-row button { color: var(--muted); }
+
+/* помидоры */
+.think { font-size: 14px; font-weight: 650; color: var(--muted); margin-left: 4px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.think.hot { color: #e5383b; }
+.turncard.mine .think { color: rgba(255,255,255,.8); }
+.turncard.mine .think.hot { color: #ffd84d; }
+button.tomato-btn {
+  background: #e5383b; color: #fff; border-color: transparent; font-weight: 700;
+  animation: wiggle .5s ease-in-out infinite alternate;
+}
+.pcard .acts button.tomato-btn { flex: 0 0 auto; }
+@keyframes wiggle { from { transform: rotate(-3deg); } to { transform: rotate(3deg); } }
+.tom { margin-left: auto; font-size: 13px; font-weight: 700; color: #e5383b; white-space: nowrap; flex: none; }
+.pcard .head .tom { padding-left: 4px; }
+.tomato-fly { position: fixed; left: 0; top: 0; margin: -18px 0 0 -18px; font-size: 36px; line-height: 1; pointer-events: none; z-index: 50; }
+.splat { position: absolute; font-size: 64px; line-height: 1; pointer-events: none; z-index: 40; animation: splat 1.4s ease-out forwards; }
+@keyframes splat {
+  0% { transform: translate(-50%, -50%) scale(.3); opacity: 1; }
+  15% { transform: translate(-50%, -50%) scale(1.3); }
+  70% { opacity: 1; }
+  100% { transform: translate(-50%, -40%) scale(1.1); opacity: 0; }
+}
+.splat-screen {
+  position: fixed; inset: 0; z-index: 60; pointer-events: none;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+  background: rgba(229, 56, 59, .28); animation: splatscreen 1.9s ease-out forwards;
+}
+.splat-screen .big { font-size: 130px; line-height: 1; animation: splatbig .5s cubic-bezier(.2, 1.6, .4, 1); }
+.splat-screen p { margin: 0 16px; font-weight: 800; font-size: 20px; text-align: center; background: var(--card); color: var(--fg); padding: 10px 16px; border-radius: 14px; box-shadow: var(--shadow); }
+@keyframes splatscreen { 0% { opacity: 0; } 8% { opacity: 1; } 75% { opacity: 1; } 100% { opacity: 0; } }
+@keyframes splatbig { from { transform: scale(.2) rotate(-30deg); } to { transform: scale(1) rotate(0); } }
+@media (prefers-reduced-motion: reduce) { button.tomato-btn, .splat-screen .big { animation: none; } }

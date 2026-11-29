@@ -258,7 +258,7 @@
     }
     if (!newer(data, store[k])) return;
     store[k] = data;
-    onStoreChange(k, data);
+    onStoreChange(k, data, !(packet && packet.retain));
     scheduleRender();
   }
   async function publish(k, data) {
@@ -267,7 +267,7 @@
     const msg = { ...data, ts: Math.max(Date.now(), ((store[k] && store[k].ts) || 0) + 1) };
     store[k] = msg;
     if (k === 'p/' + me()) seen[me()] = Date.now();
-    onStoreChange(k, msg);
+    onStoreChange(k, msg, true);
     scheduleRender();
     const payload = await seal(c.key, msg);
     await Promise.all(c.clients.map((cl) => new Promise((res) => {
@@ -284,7 +284,8 @@
     return publish('p/' + session.pid, { id: session.pid, name: session.name, joinedAt: session.joinedAt });
   }
 
-  function onStoreChange(k, data) {
+  // live — сообщение пришло только что, а не retained-копия при подписке.
+  function onStoreChange(k, data, live) {
     if (!session || !conn || !conn.joined) return;
     if (k === 'p/' + session.pid && data.left && data.kicked) {
       closeConn();
@@ -302,7 +303,92 @@
       }
       lastTurn = t;
     }
+    if (k === 'turn') turnSince = live ? Date.now() : Math.min(Date.now(), data.ts);
+    if (k.startsWith('t/')) onTomato(k.slice(2), data, live);
   }
+
+  // ---------- помидоры ----------
+  // Думаешь над вопросом дольше 10 с — в тебя можно кинуть помидор. Каждый пишет
+  // только свой ключ t/<кто кидал> = {counts: {в кого: сколько}, last: {to, id}},
+  // поэтому одновременные броски от разных людей не теряются.
+  const THINK_MS = 10000;
+  let turnSince = 0;   // когда (по нашим часам) начался текущий ход
+  let lastThrowAt = 0; // когда в текущего игрока последний раз прилетел помидор
+  const thinkSince = () => Math.max(turnSince, lastThrowAt);
+  function tomatoes(pid) {
+    let n = 0;
+    for (const k in store) if (k.startsWith('t/')) n += (store[k].counts && store[k].counts[pid]) || 0;
+    return n;
+  }
+  function throwTomato(pid) {
+    if (!pid || pid === me() || pid !== turnPid() || gstate().phase !== 'game') return;
+    if (Date.now() - thinkSince() < THINK_MS) return;
+    const cur = store['t/' + me()] || {};
+    const counts = { ...(cur.counts || {}) };
+    counts[pid] = (counts[pid] || 0) + 1;
+    publish('t/' + me(), { counts, last: { to: pid, id: uid(6) } });
+  }
+  function onTomato(from, data, live) {
+    const to = data.last && data.last.to;
+    if (!live || !to) return; // старые броски (retained) не анимируем
+    if (to === turnPid()) lastThrowAt = Date.now();
+    setTimeout(() => splat(from, to), 0); // после перерисовки, чтобы карточки были на месте
+  }
+  function splat(from, to) {
+    if (to === me()) {
+      const o = document.createElement('div');
+      o.className = 'splat-screen';
+      o.innerHTML = `<div class="big">🍅</div><p>${esc(nameOf(from))} кинул(а) в тебя помидор!</p>`;
+      document.body.appendChild(o);
+      setTimeout(() => o.remove(), 1900);
+      try { navigator.vibrate && navigator.vibrate([60, 40, 180]); } catch {}
+    }
+    const cardOf = (pid) => document.querySelector(`.pcard[data-pid="${pid}"]`);
+    const card = cardOf(to);
+    if (!card) return;
+    const r = card.getBoundingClientRect();
+    const f = cardOf(from);
+    const s0 = f ? f.getBoundingClientRect() : { left: innerWidth / 2, top: innerHeight - 40, width: 0, height: 0 };
+    const x0 = s0.left + s0.width / 2, y0 = s0.top + s0.height / 2;
+    const x1 = r.left + r.width / 2, y1 = r.top + r.height * 0.4;
+    const land = () => {
+      const c = cardOf(to); // карточку могли перерисовать, пока летел
+      const rr = c ? c.getBoundingClientRect() : r;
+      const sp = document.createElement('div');
+      sp.className = 'splat';
+      sp.textContent = '💥';
+      sp.style.left = (rr.left + rr.width / 2 + scrollX) + 'px';
+      sp.style.top = (rr.top + rr.height * 0.4 + scrollY) + 'px';
+      document.body.appendChild(sp);
+      setTimeout(() => sp.remove(), 1400);
+    };
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches || !document.body.animate) return land();
+    const t = document.createElement('div');
+    t.className = 'tomato-fly';
+    t.textContent = '🍅';
+    document.body.appendChild(t);
+    const a = t.animate([
+      { transform: `translate(${x0}px, ${y0}px) scale(.6) rotate(0deg)` },
+      { transform: `translate(${(x0 + x1) / 2}px, ${Math.min(y0, y1) - 140}px) scale(1.5) rotate(220deg)`, offset: 0.5 },
+      { transform: `translate(${x1}px, ${y1}px) scale(1) rotate(420deg)` },
+    ], { duration: 650, easing: 'ease-in' });
+    a.onfinish = () => { t.remove(); land(); };
+    a.oncancel = () => t.remove();
+  }
+  // Секунды хода тикают прямо в DOM, без перерисовки блока — иначе кнопки под
+  // пальцем пересоздавались бы каждую секунду и клики терялись.
+  function tickThink() {
+    const now = Date.now();
+    document.querySelectorAll('[data-since]').forEach((el) => {
+      const ms = Math.max(0, now - +el.dataset.since);
+      if (el.classList.contains('think')) {
+        const txt = `⏱ ${Math.floor(ms / 1000)} с`;
+        if (el.textContent !== txt) el.textContent = txt;
+        el.classList.toggle('hot', ms >= THINK_MS);
+      } else if (el.hidden !== ms < THINK_MS) el.hidden = ms < THINK_MS;
+    });
+  }
+  setInterval(tickThink, 250);
 
   // ---------- derived state ----------
   const me = () => session && session.pid;
@@ -474,6 +560,7 @@
     ui.screen = 'room'; ui.busy = false; ui.editingWord = false; ui.filling = null;
     history.replaceState(null, '', '#' + code);
     lastTurn = gstate().phase === 'game' ? turnPid() : null;
+    turnSince = Math.min(Date.now(), (store.turn && store.turn.ts) || Date.now());
     publishPresence(true);
     if (mode === 'create') publish('state', { phase: 'lobby', mode: 'next', round: 0, order: [pid], hostId: pid, assign: {} });
     timers.push(every(HEARTBEAT_MS, () => publishPresence()));
@@ -678,6 +765,7 @@
     giveup: (el) => setResult(el.dataset.pid, 'gaveup'),
     undo: (el) => undoResult(el.dataset.pid),
     pass: (el) => passTurn(el.dataset.pid || ''),
+    tomato: (el) => throwTomato(el.dataset.pid),
     unask: () => { ui.ask = null; render(); },
     clearNotes: () => { if (!confirm('Стереть заметки?')) return; ls.del(notesKey()); const n = document.getElementById('notes'); if (n) n.value = ''; },
   };
@@ -759,7 +847,7 @@
       <li class="${p.id === me() ? 'me' : ''}">
         <span class="num">${i + 1}</span>
         <span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span>
-        <span class="pname">${esc(p.name)}${p.id === me() ? ' <span class="muted">(ты)</span>' : ''}${p.id === host ? ' 👑' : ''}</span>
+        <span class="pname">${esc(p.name)}${p.id === me() ? ' <span class="muted">(ты)</span>' : ''}${p.id === host ? ' 👑' : ''}</span>${tomBadge(p.id)}
         ${canEdit ? `
           <button class="icon" data-act="up" data-pid="${p.id}" ${i === 0 ? 'disabled' : ''} aria-label="Выше">↑</button>
           <button class="icon" data-act="down" data-pid="${p.id}" ${i === ord.length - 1 ? 'disabled' : ''} aria-label="Ниже">↓</button>
@@ -885,17 +973,19 @@
     if (tp && t === me()) {
       return ['turn', `
         <section class="card turncard mine">
-          <div class="who">🎤 Твой ход!</div>
-          <p class="hint">Задавай вопросы. Ответили «нет» — передавай ход.</p>
+          <div class="who">🎤 Твой ход! <span class="think" data-since="${thinkSince()}"></span></div>
+          <p class="hint">Задавай вопросы. Ответили «нет» — передавай ход. Думаешь дольше 10 с — полетят помидоры 🍅</p>
           <button class="pass" data-act="pass" data-pid="${t}">Передать ход${nextName() || ' →'}</button>
         </section>`];
     }
     return ['turn', `
       <section class="card turncard">
-        <div class="who">${tp ? `🎤 Спрашивает: <b>${esc(tp.name)}</b>` : '🎤 Очередь ещё не назначена'}</div>
+        <div class="who">${tp ? `🎤 Спрашивает: <b>${esc(tp.name)}</b> <span class="think" data-since="${thinkSince()}"></span>` : '🎤 Очередь ещё не назначена'}</div>
         ${amHost() ? `<button class="pass-host" data-act="pass" data-pid="${tp ? t : ''}">${tp ? `Передать ход за ${esc(tp.name)} →` : 'Назначить ход'}</button>` : ''}
       </section>`];
   }
+
+  function tomBadge(pid) { const n = tomatoes(pid); return n ? `<span class="tom" title="Помидоров: ${n}">🍅${n}</span>` : ''; }
 
   function nextName() { const n = nextTurnPid(); return n ? ` → ${esc(nameOf(n))}` : ''; }
 
@@ -943,9 +1033,13 @@
       acts = `<button class="small" data-act="fill" data-pid="${p.id}">✍️ Загадать</button>`;
     }
 
+    // Думает дольше 10 с — у остальных на его карточке появляется 🍅 (показывает tickThink).
+    if (!isMe && t === p.id && !s && !filling) {
+      acts = `<button class="small tomato-btn" data-act="tomato" data-pid="${p.id}" data-since="${thinkSince()}" title="Бросить помидор" hidden>🍅 Бросить</button>` + acts;
+    }
     return `
-      <div class="pcard ${isMe ? 'me' : ''} ${t === p.id ? 'turn' : ''} ${s ? 'done' : ''}">
-        <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span><span class="nm">${esc(p.name)}</span>${isMe ? '<span class="muted small">(ты)</span>' : ''}${t === p.id ? ' 🎤' : ''}</div>
+      <div class="pcard ${isMe ? 'me' : ''} ${t === p.id ? 'turn' : ''} ${s ? 'done' : ''}" data-pid="${p.id}">
+        <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span><span class="nm">${esc(p.name)}</span>${isMe ? '<span class="muted small">(ты)</span>' : ''}${t === p.id ? ' 🎤' : ''}${tomBadge(p.id)}</div>
         ${sticky}
         ${meta ? `<div class="meta">${meta}</div>` : ''}
         ${acts ? `<div class="acts">${acts}</div>` : ''}
@@ -1021,6 +1115,7 @@
       if (el.id === 'notes') el.value = ls.get(notesKey(), '');
       else el.value = drafts[el.id] ?? el.dataset.default ?? '';
     });
+    tickThink();
     if (aid) {
       const n = document.getElementById(aid);
       if (n && n !== active) {
