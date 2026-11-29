@@ -256,7 +256,16 @@
       const pid = k.slice(2);
       if (!(seen[pid] >= at)) seen[pid] = at;
     }
-    if (!newer(data, store[k])) return;
+    if (!newer(data, store[k])) {
+      // Пришла копия, не новее нашей. Та же самая — кто-то уже (пере)отправил её, лечить
+      // не надо. Старее — значит, брокер сейчас хранит устаревшее (запоздалое сообщение
+      // с мёртвого соединения, гонка двух нажатий): тот, кто обновит страницу, увидит
+      // старый ход. Перевыкладываем свою, более новую копию.
+      if (JSON.stringify(data) === JSON.stringify(store[k])) cancelHeal(k);
+      else scheduleHeal(c, k);
+      return;
+    }
+    cancelHeal(k);
     store[k] = data;
     onStoreChange(k, data, !(packet && packet.retain));
     scheduleRender();
@@ -269,6 +278,9 @@
     if (k === 'p/' + me()) seen[me()] = Date.now();
     onStoreChange(k, msg, true);
     scheduleRender();
+    await send(c, k, msg);
+  }
+  async function send(c, k, msg) {
     const payload = await seal(c.key, msg);
     await Promise.all(c.clients.map((cl) => new Promise((res) => {
       setTimeout(res, 4000);
@@ -277,6 +289,18 @@
       } catch { res(); }
     })));
   }
+  // Лечение retained: ждём случайные 0,3–1,5 с — если за это время кто-то другой уже
+  // перевыложил ту же копию, мы её получим и отменим своё (чтобы не слать все разом).
+  const heals = {};
+  function scheduleHeal(c, k) {
+    if (heals[k] || !store[k]) return;
+    heals[k] = setTimeout(() => {
+      delete heals[k];
+      if (c === conn && store[k]) send(c, k, store[k]);
+    }, 300 + Math.random() * 1200);
+  }
+  function cancelHeal(k) { if (heals[k]) { clearTimeout(heals[k]); delete heals[k]; } }
+
   function publishPresence(force = false) {
     if (!conn || !conn.joined || !session) return;
     const cur = store['p/' + session.pid];
@@ -313,8 +337,9 @@
   // поэтому одновременные броски от разных людей не теряются.
   const THINK_MS = 10000;
   let turnSince = 0;   // когда (по нашим часам) начался текущий ход
-  let lastThrowAt = 0; // когда в текущего игрока последний раз прилетел помидор
-  const thinkSince = () => Math.max(turnSince, lastThrowAt);
+  let myThrowAt = 0;   // когда Я последний раз кидал — у каждого своя перезарядка,
+                       // чужие броски мою кнопку не блокируют, кидать можно хоть всем разом
+  const throwReadySince = () => Math.max(turnSince, myThrowAt);
   function tomatoes(pid) {
     let n = 0;
     for (const k in store) if (k.startsWith('t/')) n += (store[k].counts && store[k].counts[pid]) || 0;
@@ -322,7 +347,8 @@
   }
   function throwTomato(pid) {
     if (!pid || pid === me() || pid !== turnPid() || gstate().phase !== 'game') return;
-    if (Date.now() - thinkSince() < THINK_MS) return;
+    if (Date.now() - throwReadySince() < THINK_MS) return;
+    myThrowAt = Date.now();
     const cur = store['t/' + me()] || {};
     const counts = { ...(cur.counts || {}) };
     counts[pid] = (counts[pid] || 0) + 1;
@@ -331,7 +357,6 @@
   function onTomato(from, data, live) {
     const to = data.last && data.last.to;
     if (!live || !to) return; // старые броски (retained) не анимируем
-    if (to === turnPid()) lastThrowAt = Date.now();
     setTimeout(() => splat(from, to), 0); // после перерисовки, чтобы карточки были на месте
   }
   function splat(from, to) {
@@ -978,14 +1003,14 @@
     if (tp && t === me()) {
       return ['turn', `
         <section class="card turncard mine">
-          <div class="who">🎤 Твой ход! <span class="think" data-since="${thinkSince()}"></span></div>
+          <div class="who">🎤 Твой ход! <span class="think" data-since="${turnSince}"></span></div>
           <p class="hint">Задавай вопросы. Ответили «нет» — передавай ход. Думаешь дольше 10 с — полетят помидоры 🍅</p>
           <button class="pass" data-act="pass" data-pid="${t}">Передать ход${nextName() || ' →'}</button>
         </section>`];
     }
     return ['turn', `
       <section class="card turncard">
-        <div class="who">${tp ? `🎤 Спрашивает: <b>${esc(tp.name)}</b> <span class="think" data-since="${thinkSince()}"></span>` : '🎤 Очередь ещё не назначена'}</div>
+        <div class="who">${tp ? `🎤 Спрашивает: <b>${esc(tp.name)}</b> <span class="think" data-since="${turnSince}"></span>` : '🎤 Очередь ещё не назначена'}</div>
         ${amHost() ? `<button class="pass-host" data-act="pass" data-pid="${tp ? t : ''}">${tp ? `Передать ход за ${esc(tp.name)} →` : 'Назначить ход'}</button>` : ''}
       </section>`];
   }
@@ -1042,7 +1067,7 @@
     if (!isMe && amHost() && asking('kick', p.id)) {
       acts = askBtn({ act: 'kick', pid: p.id, cls: 'small danger', q: `Удалить «${esc(p.name)}» из игры?`, yes: 'Удалить' });
     } else if (!isMe && t === p.id && !s && !filling) {
-      acts = `<button class="small tomato-btn" data-act="tomato" data-pid="${p.id}" data-since="${thinkSince()}" title="Бросить помидор" hidden>🍅 Бросить</button>` + acts;
+      acts = `<button class="small tomato-btn" data-act="tomato" data-pid="${p.id}" data-since="${throwReadySince()}" title="Бросить помидор" hidden>🍅 Бросить</button>` + acts;
     }
     return `
       <div class="pcard ${isMe ? 'me' : ''} ${t === p.id ? 'turn' : ''} ${s ? 'done' : ''}" data-pid="${p.id}">
