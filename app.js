@@ -47,7 +47,7 @@
   let conn = null;
   let store = {};
   const drafts = {};
-  const ui = { screen: 'start', tab: 'create', error: '', busy: false, editingWord: false, filling: null, wordError: '', ask: null };
+  const ui = { screen: 'start', tab: 'create', error: '', busy: false, editingWord: false, filling: null, wordError: '', ask: null, claim: null };
   let timers = [];
   let lastTurn = null;
   // Когда мы последний раз слышали игрока — по НАШИМ часам. Метке ts из сообщения
@@ -80,7 +80,39 @@
   function b64(u8) { let s = ''; for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]); return btoa(s); }
   function unb64(s) { const bin = atob(s); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; }
   async function sha256hex(s) { const h = await crypto.subtle.digest('SHA-256', enc.encode(s)); return Array.from(new Uint8Array(h), (b) => b.toString(16).padStart(2, '0')).join(''); }
-  function hashCode() { return normCode(decodeURIComponent(location.hash.slice(1))).slice(0, 5); }
+  function hashCode() { return normCode(decodeURIComponent(location.hash.slice(1)).split('~')[0]).slice(0, 5); }
+
+  // Личная ссылка «продолжить на другом устройстве»: …/#КОД~токен, токен — base64url
+  // от {p: пароль, i: id игрока, n: имя, j: joinedAt}. Всё после # браузер на сервер
+  // не отправляет; после входа токен из адресной строки убираем.
+  function b64url(u8) { return b64(u8).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+  function transferLink() {
+    const t = b64url(enc.encode(JSON.stringify({ p: session.pass, i: session.pid, n: session.name, j: session.joinedAt })));
+    return location.origin + location.pathname + '#' + session.code + '~' + t;
+  }
+  function readTransfer() {
+    const h = decodeURIComponent(location.hash.slice(1));
+    const i = h.indexOf('~');
+    if (i < 0) return null;
+    try {
+      let t = h.slice(i + 1).replace(/-/g, '+').replace(/_/g, '/');
+      t = t.padEnd(t.length + ((4 - (t.length % 4)) % 4), '=');
+      const o = JSON.parse(dec.decode(unb64(t)));
+      const code = normCode(h.slice(0, i)).slice(0, 5);
+      if (code.length !== 5 || !o.p || !o.i) return null;
+      return { code, pass: String(o.p), pid: String(o.i), name: String(o.n || '').slice(0, 20), joinedAt: +o.j || Date.now() };
+    } catch { return null; }
+  }
+  // Вход по личной ссылке: становимся этим игроком на этом устройстве.
+  function applyTransfer() {
+    const t = readTransfer();
+    if (!t) return false;
+    session = t;
+    ls.set('bmzk:session', session);
+    if (t.name) ls.set('bmzk:name', t.name);
+    history.replaceState(null, '', '#' + t.code);
+    return true;
+  }
 
   function toast(msg) {
     $toast.textContent = msg;
@@ -411,8 +443,26 @@
     }
 
     const reuse = session && session.code === code && session.pid;
-    let pid = reuse ? session.pid : uid(10);
-    let joinedAt = (reuse && session.joinedAt) || Date.now();
+    // Вход с другого устройства: в лобби уже есть игрок с таким именем — спросим,
+    // не он ли это. Если да — продолжит под его id: то же слово, ход, место, корона.
+    if (mode === 'join' && !reuse) {
+      const twin = players().find((p) => normName(p.name) === normName(name));
+      if (twin) {
+        ui.claim = { c, code, pass, name, pid: twin.id };
+        ui.busy = false;
+        render();
+        return;
+      }
+    }
+    finishJoin(c, mode, code, pass, name, null);
+  }
+
+  function finishJoin(c, mode, code, pass, name, claimPid) {
+    const reuse = session && session.code === code && session.pid;
+    let pid = claimPid || (reuse ? session.pid : uid(10));
+    const claimed = claimPid && store['p/' + claimPid];
+    let joinedAt = (claimed && claimed.joinedAt) || (reuse && session.joinedAt) || Date.now();
+    if (claimed) name = claimed.name;
     const prev = store['p/' + pid];
     if (prev && prev.kicked) {
       if (mode === 'rejoin') { closeConn(); clearSession(); ui.tab = 'join'; return fail('Хост удалил тебя из лобби.'); }
@@ -432,6 +482,19 @@
     render();
   }
 
+  function normName(s) { return String(s || '').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' '); }
+
+  function claimAnswer(yes) {
+    const k = ui.claim;
+    ui.claim = null;
+    if (!k || k.c !== conn) { render(); return; }
+    if (yes) return finishJoin(k.c, 'join', k.code, k.pass, k.name, k.pid);
+    // Два одинаковых имени в одном лобби только путают — просим другое.
+    closeConn();
+    fail(`Имя «${k.name}» в этом лобби уже занято — добавь, например, первую букву фамилии`);
+    focusSoon('name');
+  }
+
   async function leaveRoom() {
     if (!confirm('Выйти из лобби?')) return;
     const s = session;
@@ -440,6 +503,16 @@
     clearSession();
     ui.screen = 'start'; ui.tab = 'join'; ui.error = '';
     render();
+  }
+
+  async function shareDevice() {
+    const url = transferLink();
+    const warn = 'Это ссылка-вход за тебя — не отправляй её другим игрокам.';
+    if (navigator.share && matchMedia('(pointer: coarse)').matches) {
+      try { await navigator.share({ title: 'Бумажка — продолжить игру', url }); toast(warn); return; } catch (e) { if (e && e.name === 'AbortError') return; }
+    }
+    try { await navigator.clipboard.writeText(url); toast('Ссылка скопирована. Открой её на другом устройстве. ' + warn); }
+    catch { prompt('Открой эту ссылку на другом устройстве. ' + warn, url); }
   }
 
   async function shareInvite() {
@@ -577,7 +650,10 @@
     theme: cycleTheme,
     tab:(el) => { ui.tab = el.dataset.tab; ui.error = ''; render(); },
     go: submitStart,
+    claimYes: () => claimAnswer(true),
+    claimNo: () => claimAnswer(false),
     share: shareInvite,
+    device: shareDevice,
     leave: leaveRoom,
     mode: (el) => setMode(el.dataset.mode),
     up: (el) => movePlayer(el.dataset.pid, -1),
@@ -614,7 +690,21 @@
     return `<button class="${cls}" data-act="${act}" data-pid="${pid}" data-ask="1">${label}</button>`;
   }
 
+  function viewClaim() {
+    const k = ui.claim;
+    const p = pById(k.pid);
+    return [['claim', `
+      <div class="card start-card">
+        <h2>Это ты?</h2>
+        <p>В лобби <b>${esc(k.code)}</b> уже есть игрок <b>«${esc(p ? p.name : k.name)}»</b>${p && isOnline(p) ? ' — он сейчас в сети' : ''}.</p>
+        <p class="muted small">Если это ты с другого устройства — продолжишь с того же места: то же слово, очередь, результаты. Заметки остаются на старом устройстве.</p>
+        <button class="primary wide" data-act="claimYes">Да, это я — продолжить</button>
+        <button class="wide" data-act="claimNo">Нет, я другой игрок</button>
+      </div>`]];
+  }
+
   function viewStart() {
+    if (ui.claim) return viewClaim();
     const join = ui.tab === 'join';
     return [['start', `
       <div class="start-tools">${themeBtn()}</div>
@@ -885,6 +975,7 @@
     const out = [viewHeader()];
     if (st.phase === 'game') out.push(viewTask(), viewProgress(), viewTurn(), viewBoard(), viewNotes(), viewHostControls());
     else out.push(viewPlayers(), viewMode(), viewRules());
+    out.push(['device', `<div class="device-row"><button class="small ghost" data-act="device">📱 Продолжить на другом устройстве</button></div>`]);
     return out.filter(Boolean);
   }
 
@@ -980,6 +1071,12 @@
   window.addEventListener('online', onResume);
   document.addEventListener('resume', onResume); // Chrome Android: вкладку разморозили
   window.addEventListener('hashchange', () => {
+    if (readTransfer()) {
+      closeConn(); ui.claim = null; ui.screen = 'start';
+      applyTransfer();
+      enterRoom('rejoin', session.code, session.pass, session.name);
+      return;
+    }
     if (ui.screen === 'start') { const c = hashCode(); if (c) { ui.tab = 'join'; drafts.code = c; const el = document.getElementById('code'); if (el) el.value = c; render(); } }
   });
 
@@ -988,6 +1085,7 @@
     $app.innerHTML = '<div class="card"><p class="err">Не загрузилась библиотека связи. Обнови страницу.</p></div>';
     return;
   }
+  applyTransfer();
   const hc = hashCode();
   if (session && session.code && session.pass && !session.stale && (!hc || hc === session.code)) {
     enterRoom('rejoin', session.code, session.pass, session.name);

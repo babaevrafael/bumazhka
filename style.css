@@ -249,3 +249,5 @@ button.pass-host { width: 100%; padding: 12px; font-weight: 650; border: 2px sol
   .net .lbl { display: none; }
   .code-btn { padding: 8px 10px; }
 }
+.device-row { display: flex; justify-content: center; }
+.device-row button { color: var(--muted); }
