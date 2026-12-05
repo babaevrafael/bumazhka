@@ -47,7 +47,7 @@
   let conn = null;
   let store = {};
   const drafts = {};
-  const ui = { screen: 'start', tab: 'create', error: '', busy: false, editingWord: false, filling: null, wordError: '', ask: null, claim: null };
+  const ui = { screen: 'start', tab: 'create', error: '', busy: false, editingWord: false, filling: null, wordError: '', ask: null, claim: null, spyGuessing: false };
   let timers = [];
   let lastTurn = null;
   // Когда мы последний раз слышали игрока — по НАШИМ часам. Метке ts из сообщения
@@ -319,10 +319,12 @@
       ui.error = 'Хост удалил тебя из лобби.';
       return;
     }
-    if (k === 'turn' || k === 'state') {
-      const t = gstate().phase === 'game' ? turnPid() : null;
+    if (k === 'turn' || k === 'state' || k === 'spy') {
+      const ph = gstate().phase;
+      const sp = ph === 'spy' ? spyRound() : null;
+      const t = ph === 'game' || (sp && sp.phase === 'talk') ? turnPid() : null;
       if (t && t === session.pid && lastTurn !== t) {
-        toast('🎤 Твой ход — задавай вопрос!');
+        toast(ph === 'spy' ? '🎤 Твой ход — назови ассоциацию!' : '🎤 Твой ход — задавай вопрос!');
         try { navigator.vibrate && navigator.vibrate([120, 60, 120]); } catch {}
       }
       lastTurn = t;
@@ -679,8 +681,13 @@
   function toLobby() {
     if (!amHost()) return;
     const st = gstate();
-    const unfinished = Object.keys(st.assign || {}).some((id) => pById(id) && inPlay(id));
-    if (unfinished && !confirm('Не все ещё угадали. Закончить раунд?')) return;
+    if (st.phase === 'spy') {
+      const sp = spyRound();
+      if (sp && sp.phase !== 'over' && !confirm('Раунд ещё идёт. Закончить без результата?')) return;
+    } else {
+      const unfinished = Object.keys(st.assign || {}).some((id) => pById(id) && inPlay(id));
+      if (unfinished && !confirm('Не все ещё угадали. Закончить раунд?')) return;
+    }
     publish('state', { ...st, phase: 'lobby' });
   }
 
@@ -747,6 +754,205 @@
     publish('turn', { round: gstate().round, pid: nextTurnPid() });
   }
 
+  // ---------- шпион ----------
+  // Всем, кроме шпиона(ов), показываем одно слово; по кругу говорят ассоциации,
+  // потом голосуют. Выбывает набравший больше голосов. Пойманный последний шпион
+  // может угадать слово. Шпионы побеждают, когда их столько же, сколько остальных.
+  //
+  // Ключи раунда:
+  //   spy       {round, word, theme, hint, spies[], order[], first, phase: talk|vote|guess|over,
+  //              out[], vr (номер голосования), last, caught, winner, reason, guess, guesser}
+  //   v/<pid>   голос {round, vr, to}
+  //   sg/<pid>  догадка шпиона {round, guess}
+  //   a/<pid>   мои ассоциации {round, list: [{c: круг, t: текст}]}
+  //   score     {hist: {раунд: {winner, spies, players}}, recent: [последние слова]}
+  //   turn      {round, pid, c: круг}
+  // Решения (подсчёт голосов, итог) принимает клиент хоста — spyTick().
+  // Как и в «Бумажке», секретность на честном слове: слово лежит у всех в памяти.
+  const SPY = window.SPY_WORDS || {};
+  const SPY_THEMES = Object.keys(SPY);
+  const gameOf = () => gstate().game || 'paper';
+  const spyCfg = () => ({ theme: 'any', spies: 1, hint: true, ...(gstate().spyCfg || {}) });
+  const randInt = (n) => crypto.getRandomValues(new Uint32Array(1))[0] % n;
+  function spyRound() { const s = store.spy; return gstate().phase === 'spy' && s && s.round === gstate().round ? s : null; }
+  function spyAlive(sp = spyRound()) { return sp ? sp.order.filter((id) => pById(id) && !sp.out.includes(id)) : []; }
+  const isSpy = (pid, sp = spyRound()) => !!sp && sp.spies.includes(pid);
+  const inSpyRound = (pid, sp = spyRound()) => !!sp && sp.order.includes(pid);
+  function spyVote(pid, sp = spyRound()) { const v = store['v/' + pid]; return sp && v && v.round === sp.round && v.vr === sp.vr ? v.to : null; }
+  function spyGuess(pid, sp = spyRound()) { const g = store['sg/' + pid]; return sp && g && g.round === sp.round && g.guess ? g : null; }
+  function assocs(pid) { const a = store['a/' + pid]; return a && a.round === gstate().round ? a.list || [] : []; }
+  function spyTurn() { const t = store.turn; return t && t.round === gstate().round ? t : null; }
+  function themeLine(sp) { const th = sp.theme && SPY[sp.theme]; return th ? `${th.emoji} ${th.label}` : '✍️ своё слово'; }
+
+  // Слово угадано, если совпало без регистра/знаков или с одной опечаткой (для слов от 5 букв).
+  function lev(a, b) {
+    const d = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      let prev = d[0]; d[0] = i;
+      for (let j = 1; j <= b.length; j++) { const t = d[j]; d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1)); prev = t; }
+    }
+    return d[b.length];
+  }
+  function wordMatch(guess, word) {
+    const a = normWord(guess), b = normWord(word);
+    return !!a && (a === b || (b.length >= 5 && lev(a, b) <= 1));
+  }
+
+  function setGame(g) { if (amHost() && (g === 'paper' || g === 'spy')) publish('state', { ...gstate(), game: g }); }
+  function setSpyCfg(patch) { if (amHost()) publish('state', { ...gstate(), spyCfg: { ...spyCfg(), ...patch } }); }
+
+  function startSpy() {
+    if (!amHost()) return;
+    const cfg = spyCfg();
+    const parts = ordered().filter(isActive).map((p) => p.id);
+    if (parts.length < 3) return toast('Для «Шпиона» нужно хотя бы 3 игрока');
+    const score = store.score || { hist: {}, recent: [] };
+    let word, theme = null;
+    if (cfg.theme === 'custom') {
+      word = String(drafts.spyword || '').trim().slice(0, 60);
+      if (!word) { toast('Впиши слово для раунда'); focusSoon('spyword'); return; }
+    } else {
+      const pool = cfg.theme === 'any' || !SPY[cfg.theme] ? SPY_THEMES : [cfg.theme];
+      theme = pool[randInt(pool.length)];
+      const fresh = SPY[theme].words.filter((w) => !(score.recent || []).includes(w));
+      const list = fresh.length ? fresh : SPY[theme].words;
+      word = list[randInt(list.length)];
+    }
+    // Своё слово хост знает — шпионом ему быть нельзя.
+    const cands = cfg.theme === 'custom' ? parts.filter((id) => id !== me()) : parts;
+    const n = Math.max(1, Math.min(cfg.spies, Math.floor((parts.length - 1) / 2)));
+    const spies = shuffle(cands.slice()).slice(0, n);
+    const st = gstate();
+    const round = (st.round || 0) + 1;
+    const first = parts[randInt(parts.length)];
+    drafts.spyword = ''; drafts.assoc = ''; drafts.spyguess = ''; ui.spyGuessing = false;
+    publish('state', { ...st, phase: 'spy', round, order: ordered().map((p) => p.id), hostId: st.hostId || me() });
+    publish('spy', { round, word, theme, hint: !!cfg.hint, spies, order: parts, first, phase: 'talk', out: [], vr: 1, last: null, winner: null });
+    publish('turn', { round, pid: first, c: 1 });
+    publish('score', { ...score, recent: [...(score.recent || []), word].slice(-60) });
+  }
+
+  // С кого начинается круг: first, а если он выбыл — следующий живой после него.
+  function spyStarter(sp) {
+    const al = spyAlive(sp);
+    const i = Math.max(0, sp.order.indexOf(sp.first));
+    for (let k = 0; k < sp.order.length; k++) { const id = sp.order[(i + k) % sp.order.length]; if (al.includes(id)) return id; }
+    return null;
+  }
+  function spyNextTurn(sp, cur) {
+    const al = spyAlive(sp);
+    const t = spyTurn();
+    const c = (t && t.c) || 1;
+    const i = sp.order.indexOf(cur);
+    for (let k = 1; k <= sp.order.length; k++) {
+      const id = sp.order[(((i + k) % sp.order.length) + sp.order.length) % sp.order.length];
+      if (al.includes(id)) return { pid: id, c: id === spyStarter(sp) && i >= 0 ? c + 1 : c };
+    }
+    return { pid: null, c };
+  }
+  function spyPass(expected) {
+    const sp = spyRound();
+    if (!sp || sp.phase !== 'talk') return;
+    const t = spyTurn();
+    if (Date.now() - lastPassAt < 1000) return;
+    if (((t && t.pid) || '') !== expected) { toast('Ход уже перешёл'); render(); return; }
+    lastPassAt = Date.now();
+    if (expected && expected === me()) {
+      const text = String(drafts.assoc || '').trim().slice(0, 40);
+      if (text) publish('a/' + me(), { round: sp.round, list: [...assocs(me()), { c: (t && t.c) || 1, t: text }] });
+      drafts.assoc = '';
+    }
+    publish('turn', { round: sp.round, ...spyNextTurn(sp, expected) });
+  }
+
+  function spyStartVote() { const sp = spyRound(); if (amHost() && sp && sp.phase === 'talk') publish('spy', { ...sp, phase: 'vote' }); }
+  function spyCancelVote() { const sp = spyRound(); if (amHost() && sp && sp.phase === 'vote') publish('spy', { ...sp, phase: 'talk', vr: sp.vr + 1 }); }
+  function spyCastVote(to) {
+    const sp = spyRound();
+    if (!sp || sp.phase !== 'vote' || to === me() || !spyAlive(sp).includes(me())) return;
+    publish('v/' + me(), { round: sp.round, vr: sp.vr, to });
+  }
+  function spySendGuess() {
+    const sp = spyRound();
+    const guess = String(drafts.spyguess || '').trim().slice(0, 60);
+    if (!sp || !isSpy(me(), sp)) return;
+    if (!guess) { toast('Напиши слово'); return; }
+    ui.spyGuessing = false; drafts.spyguess = '';
+    publish('sg/' + me(), { round: sp.round, guess });
+  }
+
+  function spyFinish(sp, winner, reason, guess = null, guesser = null) {
+    publish('spy', { ...sp, phase: 'over', winner, reason, guess, guesser });
+    const score = store.score || { hist: {}, recent: [] };
+    publish('score', { ...score, hist: { ...(score.hist || {}), [sp.round]: { winner, spies: sp.spies, players: sp.order } } });
+  }
+
+  function spyTally(sp) {
+    const al = spyAlive(sp);
+    const votes = {};
+    for (const id of al) { const to = spyVote(id, sp); if (to && al.includes(to)) (votes[to] = votes[to] || []).push(id); }
+    const max = Math.max(0, ...Object.values(votes).map((v) => v.length));
+    if (!max) return;
+    const top = Object.keys(votes).filter((id) => votes[id].length === max);
+    const t = spyTurn();
+    const c = ((t && t.c) || 1) + 1;
+    if (top.length > 1) {
+      publish('spy', { ...sp, phase: 'talk', vr: sp.vr + 1, last: { tie: true, votes } });
+      publish('turn', { round: sp.round, pid: spyStarter(sp), c });
+      return;
+    }
+    const x = top[0];
+    const sp2 = { ...sp, out: [...sp.out, x], last: { pid: x, spy: sp.spies.includes(x), votes } };
+    const al2 = al.filter((id) => id !== x);
+    const spiesLeft = sp.spies.filter((id) => al2.includes(id));
+    if (sp.spies.includes(x) && !spiesLeft.length) { publish('spy', { ...sp2, phase: 'guess', caught: x }); return; }
+    if (spiesLeft.length >= al2.length - spiesLeft.length) { spyFinish(sp2, 'spies', 'outnumber'); return; }
+    publish('spy', { ...sp2, phase: 'talk', vr: sp.vr + 1 });
+    publish('turn', { round: sp.round, pid: spyStarter(sp2), c });
+  }
+
+  // Ход партии двигает только клиент хоста. Вызывается перед каждой перерисовкой;
+  // всё идемпотентно — публикация сразу меняет store, и условие больше не выполняется.
+  function spyTick() {
+    if (!conn || !conn.joined || !amHost()) return;
+    const sp = spyRound();
+    if (!sp || sp.phase === 'over') return;
+    const al = spyAlive(sp);
+    if (sp.phase === 'guess') {
+      const g = spyGuess(sp.caught, sp);
+      if (g) { const ok = wordMatch(g.guess, sp.word); spyFinish(sp, ok ? 'spies' : 'civ', ok ? 'lastguess' : 'caught', g.guess, sp.caught); }
+      else if (!pById(sp.caught)) spyFinish(sp, 'civ', 'caught');
+      return;
+    }
+    const spiesAlive = sp.spies.filter((id) => al.includes(id));
+    if (!spiesAlive.length) { spyFinish(sp, 'civ', 'spyleft'); return; }
+    for (const id of spiesAlive) {
+      const g = spyGuess(id, sp);
+      if (g) { const ok = wordMatch(g.guess, sp.word); spyFinish(sp, ok ? 'spies' : 'civ', ok ? 'early' : 'wrongguess', g.guess, id); return; }
+    }
+    if (sp.phase === 'vote' && al.every((id) => spyVote(id, sp))) { spyTally(sp); return; }
+    const t = spyTurn();
+    if (sp.phase === 'talk' && t && t.pid && !al.includes(t.pid)) publish('turn', { round: sp.round, ...spyNextTurn(sp, t.pid) });
+  }
+
+  // Хост засчитывает догадку, которую автоматика не узнала («Человек паук» vs «Спайдермен»).
+  function spyGrant() {
+    const sp = store.spy;
+    if (!amHost() || !sp || sp.phase !== 'over' || !sp.guess) return;
+    spyFinish(sp, 'spies', sp.reason === 'wrongguess' ? 'early' : 'lastguess', sp.guess, sp.guesser);
+  }
+
+  function spyScores() {
+    const pts = {};
+    for (const h of Object.values((store.score && store.score.hist) || {})) {
+      for (const id of h.players || []) {
+        const spy = (h.spies || []).includes(id);
+        pts[id] = (pts[id] || 0) + (h.winner === 'spies' && spy ? 3 : h.winner === 'civ' && !spy ? 1 : 0);
+      }
+    }
+    return pts;
+  }
+
   // ---------- theme ----------
   const THEMES = { auto: ['🌗', 'Тема: как в системе'], dark: ['🌙', 'Тема: тёмная'], light: ['☀️', 'Тема: светлая'] };
   const getTheme = () => { const t = ls.get('bmzk:theme', 'auto'); return THEMES[t] ? t : 'auto'; };
@@ -783,7 +989,22 @@
     up: (el) => movePlayer(el.dataset.pid, -1),
     down: (el) => movePlayer(el.dataset.pid, 1),
     kick: (el) => kick(el.dataset.pid, !!el.dataset.sure),
-    start: startRound,
+    start: () => (gameOf() === 'spy' ? startSpy() : startRound()),
+    game: (el) => setGame(el.dataset.game),
+    spytheme: (el) => setSpyCfg({ theme: el.dataset.theme }),
+    spyn: (el) => setSpyCfg({ spies: +el.dataset.n }),
+    spyhint: (el) => setSpyCfg({ hint: !!el.checked }),
+    spass: (el) => spyPass(el.dataset.pid || ''),
+    svote: spyStartVote,
+    sunvote: spyCancelVote,
+    stally: () => { const sp = spyRound(); if (amHost() && sp && sp.phase === 'vote') spyTally(sp); },
+    vote: (el) => spyCastVote(el.dataset.pid),
+    sguess: () => { ui.spyGuessing = true; drafts.spyguess = ''; render(); focusSoon('spyguess'); },
+    sguessCancel: () => { ui.spyGuessing = false; render(); },
+    sguessSend: spySendGuess,
+    sgrant: spyGrant,
+    sagain: startSpy,
+    sreset: () => { if (amHost()) publish('score', { ...(store.score || {}), hist: {} }); },
     lobby: toLobby,
     word: submitWord,
     editWord: () => { const t = (gstate().assign || {})[me()]; const w = t && wordFor(t); drafts.word = w ? w.word : ''; ui.editingWord = true; ui.wordError = ''; render(); focusSoon('word'); },
@@ -836,7 +1057,7 @@
       <div class="hero" style="padding-top:4px">
         <div class="logo-note">Кто я?</div>
         <h1>Бумажка</h1>
-        <p class="muted">Каждому «приклеивают» слово. Все видят чужие слова, кроме своего. Задавай вопросы «да / нет» и угадай, кто ты.</p>
+        <p class="muted">Две игры для компании в одном лобби: <b>«Кто я?»</b> — угадай слово у себя на лбу, и <b>«Шпион»</b> — вычисли того, кто не знает слово.</p>
       </div>
       <div class="card start-card">
         <label>Твоё имя
@@ -1102,12 +1323,286 @@
       </section>`];
   }
 
+  // ---------- views: шпион ----------
+  function viewGamePick() {
+    const g = gameOf();
+    const host = amHost();
+    return ['gamepick', `
+      <section class="card">
+        <h2>Во что играем</h2>
+        <div class="seg two">
+          <button data-act="game" data-game="paper" class="${g === 'paper' ? 'on' : ''}" ${host ? '' : 'disabled'}>🏷️ Кто я?<span class="sub">бумажка на лбу</span></button>
+          <button data-act="game" data-game="spy" class="${g === 'spy' ? 'on' : ''}" ${host ? '' : 'disabled'}>🕵️ Шпион<span class="sub">найди, кто не знает слово</span></button>
+        </div>
+        ${host ? '' : '<p class="muted small">Игру выбирает хост 👑.</p>'}
+      </section>`];
+  }
+
+  function viewSpySetup() {
+    const cfg = spyCfg();
+    const host = amHost();
+    const dis = host ? '' : 'disabled';
+    const act = ordered().filter(isActive);
+    const chip = (id, label) => `<button class="chipbtn ${cfg.theme === id ? 'on' : ''}" data-act="spytheme" data-theme="${id}" ${dis}>${label}</button>`;
+    const hp = pById(hostId());
+    return ['spysetup', `
+      <section class="card">
+        <h2>Тема слова</h2>
+        <div class="chips">
+          ${chip('any', '🎲 Любая')}
+          ${SPY_THEMES.map((t) => chip(t, `${SPY[t].emoji} ${SPY[t].label}`)).join('')}
+          ${chip('custom', '✍️ Своё слово')}
+        </div>
+        ${cfg.theme === 'custom' ? (host
+          ? `<input id="spyword" maxlength="60" autocomplete="off" placeholder="Слово для раунда (никому не показывай)" data-enter="start">
+             <p class="muted small">Ты знаешь слово, поэтому в этом раунде точно не будешь шпионом.</p>`
+          : '<p class="muted small">Слово придумывает хост — он в этом раунде не шпион.</p>') : ''}
+        <h2>Шпионов</h2>
+        <div class="seg two">
+          <button data-act="spyn" data-n="1" class="${cfg.spies === 1 ? 'on' : ''}" ${dis}>🕵️ Один</button>
+          <button data-act="spyn" data-n="2" class="${cfg.spies === 2 ? 'on' : ''}" ${dis}>🕵️🕵️ Два<span class="sub">от 5 игроков</span></button>
+        </div>
+        <label class="check"><input type="checkbox" data-act="spyhint" ${cfg.hint ? 'checked' : ''} ${dis}> Шпион знает тему (так ему проще не спалиться)</label>
+        ${host
+          ? `<button class="primary wide" data-act="start" ${act.length < 3 ? 'disabled' : ''}>🕵️ Начать раунд</button>${act.length < 3 ? '<p class="muted small">Нужно хотя бы 3 игрока.</p>' : ''}`
+          : `<p class="muted">Ждём, пока ${hp ? esc(hp.name) : 'хост'} 👑 начнёт раунд…</p>`}
+      </section>`];
+  }
+
+  function viewSpyRules() {
+    return ['spyrules', `
+      <section class="card">
+        <details>
+          <summary>Как играть в «Шпиона»</summary>
+          <ol>
+            <li>Всем, кроме шпиона, показывается одно и то же слово. Шпион видит только «🕵️ Ты шпион».</li>
+            <li>По кругу каждый называет одну ассоциацию к слову — так, чтобы свои поняли, что ты в теме, а шпион не догадался, что за слово.</li>
+            <li>Шпион слова не знает: слушает ассоциации и старается не выдать себя.</li>
+            <li>Когда кажется, что шпион понятен, хост запускает голосование. Выбывает тот, за кого больше голосов; при ничьей — ещё круг.</li>
+            <li>Выбили не того — играем дальше. Шпионы побеждают, если их останется столько же, сколько остальных.</li>
+            <li>Поймали последнего шпиона — у него последний шанс назвать слово. Угадал — победа за ним. Ещё шпион может в любой момент нажать «Я знаю слово!», но если ошибётся — проиграет.</li>
+            <li>Очки: шпиону за победу +3, остальным за победу +1.</li>
+          </ol>
+        </details>
+      </section>`];
+  }
+
+  function viewScores() {
+    const hist = (store.score && store.score.hist) || {};
+    if (!Object.keys(hist).length) return null;
+    const pts = spyScores();
+    const rows = Object.keys(pts).filter(pById).sort((a, b) => pts[b] - pts[a]);
+    if (!rows.length) return null;
+    return ['scores', `
+      <section class="card">
+        <div class="row between"><h2>🏅 Счёт</h2><span class="muted small">раундов: ${Object.keys(hist).length}</span></div>
+        <div class="scores">${rows.map((id) => `<span class="score ${id === me() ? 'me' : ''}">${esc(nameOf(id))} <b>${pts[id]}</b></span>`).join('')}</div>
+        ${amHost() && gstate().phase !== 'spy' ? askBtn({ act: 'sreset', cls: 'small ghost', label: 'Сбросить счёт', q: 'Обнулить счёт?', yes: 'Обнулить' }) : ''}
+      </section>`];
+  }
+
+  // Карточка «нажми и держи». Обложка одинаковая у всех, чтобы по экрану соседа
+  // нельзя было понять, шпион он или нет.
+  function viewSpyCard() {
+    const sp = spyRound();
+    if (!inSpyRound(me(), sp)) {
+      return ['spycard', '<section class="card"><p>Раунд уже идёт — ты в нём зритель. Сыграешь со следующего 🙂</p></section>'];
+    }
+    const spy = isSpy(me(), sp);
+    const secret = spy
+      ? `<div class="role-spy">🕵️ Ты шпион!</div><div class="small">${sp.hint && sp.theme ? `Тема: ${themeLine(sp)}` : 'Слова не знаешь — слушай ассоциации'}</div>`
+      : `<div class="sticky">${esc(sp.word)}</div><div class="small">Тема: ${themeLine(sp)}</div>`;
+    return ['spycard-' + sp.round, `
+      <section class="card reveal-card">
+        <div class="reveal" data-hold>
+          <div class="cover">👆 Нажми и держи,<br>чтобы посмотреть свою карточку</div>
+          <div class="secret">${secret}</div>
+        </div>
+        <p class="muted small">Отпустишь — карточка закроется. Не показывай экран соседям.</p>
+      </section>`];
+  }
+
+  // Под карточкой: кнопка досрочной догадки для шпиона / пометка «ты выбыл».
+  function viewSpyMe() {
+    const sp = spyRound();
+    if (!inSpyRound(me(), sp) || sp.phase === 'over') return null;
+    if (sp.out.includes(me())) {
+      if (sp.phase === 'guess' && sp.caught === me()) return null;
+      return ['spyme', '<p class="muted small" style="margin:-6px 4px 0">❌ Ты выбыл(а). Смотри дальше, но не подсказывай 🤫</p>'];
+    }
+    if (!isSpy(me(), sp) || sp.phase === 'guess') return null;
+    if (ui.spyGuessing) {
+      return ['spyme', `
+        <section class="card">
+          <h2>🎯 Какое слово?</h2>
+          <div class="row">
+            <input id="spyguess" class="grow" maxlength="60" autocomplete="off" placeholder="Твоя догадка" data-enter="sguessSend" style="flex:1 1 180px">
+            <button class="primary" data-act="sguessSend">Это оно!</button>
+            <button class="ghost" data-act="sguessCancel">Отмена</button>
+          </div>
+          <p class="muted small">Угадаешь — победа твоя. Ошибёшься — проиграешь. Обратно не отменить.</p>
+        </section>`];
+    }
+    return ['spyme', `<div class="device-row">${askBtn({ act: 'sguess', cls: 'small', label: '🎯 Я знаю слово!', q: 'Назвать слово сейчас? Ошибёшься — проиграешь.', yes: 'Назвать' })}</div>`];
+  }
+
+  function voteSummary(votes) {
+    return Object.keys(votes || {}).sort((a, b) => votes[b].length - votes[a].length)
+      .map((id) => `${esc(nameOf(id))} ← ${votes[id].map((v) => esc(nameOf(v))).join(', ')}`).join(' · ');
+  }
+
+  function viewSpyStatus() {
+    const sp = spyRound();
+    const al = spyAlive(sp);
+    const alive = al.includes(me());
+    const host = amHost();
+
+    if (sp.phase === 'over') {
+      const spiesTxt = sp.spies.map((id) => `<b>${esc(nameOf(id))}</b>`).join(' и ');
+      const many = sp.spies.length > 1;
+      const g = sp.guess ? `«${esc(sp.guess)}»` : '';
+      const who = sp.guesser ? esc(nameOf(sp.guesser)) : 'Шпион';
+      const reason = {
+        early: `${who} назвал(а) слово ${g} — в точку!`,
+        wrongguess: `${who} рискнул(а) назвать слово ${g} — мимо.`,
+        lastguess: `Шпиона вычислили, но он(а) угадал(а) слово: ${g}.`,
+        caught: `Шпиона вычислили, а слово он(а) не угадал(а)${g ? `: ${g}` : ''}.`,
+        outnumber: 'Шпионов осталось столько же, сколько остальных.',
+        spyleft: 'Шпион вышел из игры.',
+      }[sp.reason] || '';
+      const canGrant = host && sp.guess && (sp.reason === 'caught' || sp.reason === 'wrongguess');
+      return ['spystatus', `
+        <section class="card banner">
+          <h2>${sp.winner === 'spies' ? `🕵️ ${many ? 'Победили шпионы' : 'Победил шпион'}!` : `🎉 ${many ? 'Шпионов поймали' : 'Шпиона поймали'}!`}</h2>
+          <p>Слово: <b>${esc(sp.word)}</b> <span class="small">(${themeLine(sp)})</span></p>
+          <p>${many ? 'Шпионы' : 'Шпион'}: ${spiesTxt}</p>
+          <p class="small">${reason}</p>
+          ${sp.last && sp.last.votes ? `<p class="small">Голоса: ${voteSummary(sp.last.votes)}</p>` : ''}
+          ${canGrant ? askBtn({ act: 'sgrant', cls: 'small', label: `Засчитать ${g} — это и есть слово`, q: 'Засчитать шпиону угаданное слово?', yes: 'Засчитать' }) : ''}
+          ${host
+            ? `<div class="row">${spyCfg().theme === 'custom' ? '' : '<button class="primary" data-act="sagain">🕵️ Ещё раунд</button>'}<button data-act="lobby">В лобби</button></div>`
+            : '<p class="small">Хост скоро начнёт новый раунд.</p>'}
+        </section>`];
+    }
+
+    if (sp.phase === 'guess') {
+      const cn = esc(nameOf(sp.caught));
+      if (sp.caught === me()) {
+        return ['spystatus', `
+          <section class="card turncard mine">
+            <div class="who">🎯 Тебя вычислили!</div>
+            <p class="hint">Последний шанс: назови слово. Угадаешь — победа твоя.</p>
+            <input id="spyguess" maxlength="60" autocomplete="off" placeholder="Какое слово?" data-enter="sguessSend">
+            <button class="pass" data-act="sguessSend">Ответить</button>
+          </section>`];
+      }
+      return ['spystatus', `
+        <section class="card turncard">
+          <div class="who">🎯 <b>${cn}</b> — шпион!</div>
+          <p class="small">У шпиона последний шанс угадать слово… Ждём ответа.</p>
+          ${sp.last && sp.last.votes ? `<p class="muted small">Голоса: ${voteSummary(sp.last.votes)}</p>` : ''}
+        </section>`];
+    }
+
+    let last = '';
+    if (sp.last) {
+      const L = sp.last;
+      const msg = L.tie ? '🤝 Ничья в голосовании — ещё круг ассоциаций и голосуем снова.'
+        : L.spy ? `🎯 <b>${esc(nameOf(L.pid))}</b> — шпион! Но шпионов было двое — ищем второго.`
+          : `😬 Выбыл(а) <b>${esc(nameOf(L.pid))}</b> — и это был не шпион. Играем дальше!`;
+      last = `<section class="card lastres"><p>${msg}</p><p class="muted small">Голоса: ${voteSummary(L.votes)}</p></section>`;
+    }
+
+    if (sp.phase === 'vote') {
+      const mine = spyVote(me(), sp);
+      const voted = al.filter((id) => spyVote(id, sp));
+      return ['spystatus', `${last}
+        <section class="card turncard ${alive && !mine ? 'mine' : ''}">
+          <div class="who">🗳️ Голосование: кто шпион?</div>
+          ${alive
+            ? `<p class="hint">${mine ? `Твой голос: <b>${esc(nameOf(mine))}</b>. Можно передумать, пока голосуют остальные.` : 'Выбери, кого выгоняем.'}</p>
+               <div class="votes">${al.filter((id) => id !== me()).map((id) => `<button class="vote ${mine === id ? 'on' : ''}" data-act="vote" data-pid="${id}">${esc(nameOf(id))}</button>`).join('')}</div>`
+            : '<p class="hint">Ты в этом голосовании не участвуешь.</p>'}
+          <p class="small">Проголосовали ${voted.length} из ${al.length}${voted.length ? `: ${voted.map((id) => esc(nameOf(id))).join(', ')}` : ''}</p>
+          ${host ? `<div class="row">
+            <button class="small" data-act="stally" ${voted.length ? '' : 'disabled'}>Подсчитать сейчас</button>
+            <button class="small ghost" data-act="sunvote">Отменить голосование</button></div>` : ''}
+        </section>`];
+    }
+
+    // talk
+    const t = spyTurn();
+    const tp = t && t.pid && pById(t.pid);
+    const c = (t && t.c) || 1;
+    let turn;
+    if (tp && t.pid === me()) {
+      const nx = spyNextTurn(sp, t.pid).pid;
+      turn = `
+        <section class="card turncard mine">
+          <div class="who">🎤 Твой ход! <span class="hint">· круг ${c}</span></div>
+          <p class="hint">Скажи одну ассоциацию к слову — вслух или впиши сюда.</p>
+          <input id="assoc" maxlength="40" autocomplete="off" placeholder="Ассоциация (можно не писать)" data-enter="spass" data-pid="${t.pid}">
+          <button class="pass" data-act="spass" data-pid="${t.pid}">Готово${nx && nx !== me() ? ` → ${esc(nameOf(nx))}` : ''}</button>
+        </section>`;
+    } else {
+      turn = `
+        <section class="card turncard">
+          <div class="who">${tp ? `🎤 Говорит: <b>${esc(tp.name)}</b>` : '🎤 Очередь не назначена'} <span class="muted small">· круг ${c}</span></div>
+          ${host ? `<button class="pass-host" data-act="spass" data-pid="${tp ? t.pid : ''}">${tp ? `Передать ход за ${esc(tp.name)} →` : 'Назначить ход'}</button>` : ''}
+        </section>`;
+    }
+    const vote = host
+      ? askBtn({ act: 'svote', cls: 'wide', label: '🗳️ Начать голосование', q: 'Все высказались? Голосуем?', yes: 'Голосуем' })
+      : '<p class="muted small">Когда будете готовы вычислять шпиона — хост 👑 запустит голосование.</p>';
+    return ['spystatus', `${last}${turn}<div class="device-row">${vote}</div>`];
+  }
+
+  function viewSpyBoard() {
+    const sp = spyRound();
+    const t = spyTurn();
+    const over = sp.phase === 'over';
+    const cards = sp.order.filter(pById).map((id) => {
+      const p = pById(id);
+      const out = sp.out.includes(id);
+      const isMe = id === me();
+      const talking = sp.phase === 'talk' && t && t.pid === id;
+      let badges = '';
+      if (out || over) badges += sp.spies.includes(id) ? '<span class="badge spy">🕵️ шпион</span>' : (out ? '<span class="badge">❌ не шпион</span>' : '');
+      if (sp.phase === 'vote' && !out && spyVote(id, sp)) badges += '<span class="badge">✓ голос</span>';
+      const list = assocs(id);
+      const as = list.length ? list.map((a) => `<span class="assoc" title="круг ${a.c}">${esc(a.t)}</span>`).join('') : '<span class="muted small">—</span>';
+      return `
+        <div class="pcard spycard ${isMe ? 'me' : ''} ${talking ? 'turn' : ''} ${out ? 'out' : ''}" data-pid="${id}">
+          <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span><span class="nm">${esc(p.name)}</span>${isMe ? '<span class="muted small">(ты)</span>' : ''}${talking ? ' 🎤' : ''}</div>
+          <div class="assocs">${as}</div>
+          ${badges ? `<div class="acts">${badges}</div>` : ''}
+        </div>`;
+    }).join('');
+    const watchers = players().filter((p) => !sp.order.includes(p.id));
+    return ['spyboard', `
+      <div class="board">${cards}</div>
+      ${watchers.length ? `<p class="muted small" style="margin:8px 4px 0">👀 Зрители: ${watchers.map((p) => esc(p.name)).join(', ')}</p>` : ''}`];
+  }
+
+  function viewSpyHost() {
+    if (!amHost() || spyRound().phase === 'over') return null;
+    return ['hostctl', `
+      <section class="card">
+        <div class="row between">
+          <span class="muted small">Ты хост 👑 · раунд ${gstate().round}</span>
+          <button class="small" data-act="lobby">Закончить раунд → лобби</button>
+        </div>
+      </section>`];
+  }
+
   function regions() {
     if (ui.screen !== 'room' || !conn || !conn.joined || !session) return viewStart();
     const st = gstate();
     const out = [viewHeader()];
     if (st.phase === 'game') out.push(viewTask(), viewProgress(), viewTurn(), viewBoard(), viewNotes(), viewHostControls());
-    else out.push(viewPlayers(), viewMode(), viewRules());
+    else if (st.phase === 'spy' && spyRound()) out.push(viewSpyCard(), viewSpyMe(), viewSpyStatus(), viewSpyBoard(), viewScores(), viewSpyHost());
+    else if (gameOf() === 'spy') out.push(viewPlayers(), viewGamePick(), viewSpySetup(), viewScores(), viewSpyRules());
+    else out.push(viewPlayers(), viewGamePick(), viewMode(), viewRules());
     out.push(['device', `<div class="device-row"><button class="small ghost" data-act="device">📱 Продолжить на другом устройстве</button></div>`]);
     return out.filter(Boolean);
   }
@@ -1118,7 +1613,11 @@
     if (renderQueued) return;
     renderQueued = true;
     // microtask, а не rAF/setTimeout: те спят или тормозятся в фоновых вкладках.
-    queueMicrotask(() => { renderQueued = false; render(); });
+    queueMicrotask(() => {
+      renderQueued = false;
+      try { spyTick(); } catch (e) { console.error(e); }
+      render();
+    });
   }
   function render() {
     const active = document.activeElement;
@@ -1178,6 +1677,19 @@
     }
     fn(el);
   });
+  // «Нажми и держи»: карточка шпиона открыта, только пока палец на ней.
+  $app.addEventListener('pointerdown', (e) => {
+    const h = e.target.closest('[data-hold]');
+    if (!h) return;
+    e.preventDefault();
+    h.classList.add('show');
+    try { h.setPointerCapture(e.pointerId); } catch {}
+  });
+  const holdOff = () => document.querySelectorAll('[data-hold].show').forEach((h) => h.classList.remove('show'));
+  ['pointerup', 'pointercancel', 'blur'].forEach((ev) => window.addEventListener(ev, holdOff));
+  document.addEventListener('visibilitychange', holdOff);
+  $app.addEventListener('contextmenu', (e) => { if (e.target.closest('[data-hold]')) e.preventDefault(); });
+
   $app.addEventListener('input', (e) => {
     const el = e.target;
     if (!el.id) return;
