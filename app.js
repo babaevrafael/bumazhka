@@ -866,6 +866,30 @@
   }
 
   function spyStartVote() { const sp = spyRound(); if (amHost() && sp && sp.phase === 'talk') publish('spy', { ...sp, phase: 'vote' }); }
+
+  // «Готов голосовать»: r/<pid> = {round, vr, ready}. Набралось большинство живых —
+  // голосование начинается само, без хоста. Переход делает тот, чей клик стал
+  // решающим, а spyTick у хоста подстрахует. Сброс — вместе с vr (после каждого
+  // голосования или его отмены).
+  function spyReady(pid, sp = spyRound()) { const r = store['r/' + pid]; return !!sp && !!r && r.round === sp.round && r.vr === sp.vr && !!r.ready; }
+  function spyReadyInfo(sp = spyRound()) {
+    const al = spyAlive(sp);
+    return { ready: al.filter((id) => spyReady(id, sp)), need: Math.floor(al.length / 2) + 1, alive: al };
+  }
+  function spyMaybeAutoVote(sp) {
+    if (!sp || sp.phase !== 'talk') return false;
+    const { ready, need } = spyReadyInfo(sp);
+    if (ready.length < need) return false;
+    publish('spy', { ...sp, phase: 'vote' });
+    toast('🗳️ Большинство готово — голосуем!');
+    return true;
+  }
+  function spyToggleReady() {
+    const sp = spyRound();
+    if (!sp || sp.phase !== 'talk' || !spyAlive(sp).includes(me())) return;
+    publish('r/' + me(), { round: sp.round, vr: sp.vr, ready: !spyReady(me(), sp) });
+    spyMaybeAutoVote(spyRound());
+  }
   function spyCancelVote() { const sp = spyRound(); if (amHost() && sp && sp.phase === 'vote') publish('spy', { ...sp, phase: 'talk', vr: sp.vr + 1 }); }
   function spyCastVote(to) {
     const sp = spyRound();
@@ -931,6 +955,7 @@
       if (g) { const ok = wordMatch(g.guess, sp.word); spyFinish(sp, ok ? 'spies' : 'civ', ok ? 'early' : 'wrongguess', g.guess, id); return; }
     }
     if (sp.phase === 'vote' && al.every((id) => spyVote(id, sp))) { spyTally(sp); return; }
+    if (spyMaybeAutoVote(sp)) return;
     const t = spyTurn();
     if (sp.phase === 'talk' && t && t.pid && !al.includes(t.pid)) publish('turn', { round: sp.round, ...spyNextTurn(sp, t.pid) });
   }
@@ -996,6 +1021,7 @@
     spyhint: (el) => setSpyCfg({ hint: !!el.checked }),
     spass: (el) => spyPass(el.dataset.pid || ''),
     svote: spyStartVote,
+    sready: spyToggleReady,
     sunvote: spyCancelVote,
     stally: () => { const sp = spyRound(); if (amHost() && sp && sp.phase === 'vote') spyTally(sp); },
     vote: (el) => spyCastVote(el.dataset.pid),
@@ -1378,7 +1404,7 @@
             <li>Всем, кроме шпиона, показывается одно и то же слово. Шпион видит только «🕵️ Ты шпион».</li>
             <li>По кругу каждый называет одну ассоциацию к слову — так, чтобы свои поняли, что ты в теме, а шпион не догадался, что за слово.</li>
             <li>Шпион слова не знает: слушает ассоциации и старается не выдать себя.</li>
-            <li>Когда кажется, что шпион понятен, хост запускает голосование. Выбывает тот, за кого больше голосов; при ничьей — ещё круг.</li>
+            <li>Догадался, кто шпион? Жми «✋ Готов голосовать». Когда готовых станет большинство, голосование начнётся само (хост может запустить и раньше). Выбывает тот, за кого больше голосов; при ничьей — ещё круг.</li>
             <li>Выбили не того — играем дальше. Шпионы побеждают, если их останется столько же, сколько остальных.</li>
             <li>Поймали последнего шпиона — у него последний шанс назвать слово. Угадал — победа за ним. Ещё шпион может в любой момент нажать «Я знаю слово!», но если ошибётся — проиграет.</li>
             <li>Очки: шпиону за победу +3, остальным за победу +1.</li>
@@ -1551,10 +1577,18 @@
           ${host ? `<button class="pass-host" data-act="spass" data-pid="${tp ? t.pid : ''}">${tp ? `Передать ход за ${esc(tp.name)} →` : 'Назначить ход'}</button>` : ''}
         </section>`;
     }
-    const vote = host
-      ? askBtn({ act: 'svote', cls: 'wide', label: '🗳️ Начать голосование', q: 'Все высказались? Голосуем?', yes: 'Голосуем' })
-      : '<p class="muted small">Когда будете готовы вычислять шпиона — хост 👑 запустит голосование.</p>';
-    return ['spystatus', `${last}${turn}<div class="device-row">${vote}</div>`];
+    const { ready, need } = spyReadyInfo(sp);
+    const iReady = ready.includes(me());
+    const readyCard = `
+      <section class="card readycard">
+        <div class="row between">
+          <span>✋ Готовы голосовать: <b>${ready.length}</b> из ${al.length} <span class="muted small">(нужно ${need})</span></span>
+          ${alive ? `<button class="${iReady ? 'ready-on' : 'primary'}" data-act="sready">${iReady ? '✓ Я готов(а) · отменить' : '✋ Готов(а) голосовать'}</button>` : ''}
+        </div>
+        ${ready.length ? `<p class="muted small">${ready.map((id) => esc(nameOf(id))).join(', ')}</p>` : '<p class="muted small">Догадался, кто шпион? Жми — когда готовых станет большинство, голосование начнётся само.</p>'}
+        ${host ? askBtn({ act: 'svote', cls: 'small ghost', label: '🗳️ Начать голосование сейчас (хост)', q: 'Начать голосование, не дожидаясь большинства?', yes: 'Голосуем' }) : ''}
+      </section>`;
+    return ['spystatus', `${last}${turn}${readyCard}`];
   }
 
   function viewSpyBoard() {
@@ -1569,6 +1603,7 @@
       let badges = '';
       if (out || over) badges += sp.spies.includes(id) ? '<span class="badge spy">🕵️ шпион</span>' : (out ? '<span class="badge">❌ не шпион</span>' : '');
       if (sp.phase === 'vote' && !out && spyVote(id, sp)) badges += '<span class="badge">✓ голос</span>';
+      if (sp.phase === 'talk' && !out && spyReady(id, sp)) badges += '<span class="badge">✋ готов(а)</span>';
       const list = assocs(id);
       const as = list.length ? list.map((a) => `<span class="assoc" title="круг ${a.c}">${esc(a.t)}</span>`).join('') : '<span class="muted small">—</span>';
       return `

@@ -332,3 +332,5 @@ label.check input { width: 20px; height: 20px; flex: none; accent-color: var(--p
 .scores { display: flex; flex-wrap: wrap; gap: 8px; }
 .score { background: var(--bg); border: 1px solid var(--line); border-radius: 999px; padding: 5px 12px; }
 .score.me { border-color: var(--primary); }
+.readycard .row { gap: 10px; }
+button.ready-on { background: var(--ok); color: #fff; border-color: transparent; font-weight: 650; }
