@@ -822,7 +822,7 @@
     const cands = cfg.theme === 'custom' ? parts.filter((id) => id !== me()) : parts;
     const n = Math.max(1, Math.min(cfg.spies, Math.floor((parts.length - 1) / 2)));
     const spyLog = score.spyLog || Object.keys(score.hist || {}).map(Number).sort((x, y) => x - y).map((r) => score.hist[r].spies || []);
-    const spies = pickSpies(cands, n, spyLog);
+    const spies = pickSpies(cands, n, spyLog, (id) => !!(store['x/' + id] && store['x/' + id].more));
     const st = gstate();
     const round = (st.round || 0) + 1;
     const first = parts[randInt(parts.length)];
@@ -837,10 +837,11 @@
   // меньше, позапрошлом — в 2 раза, и т.д. В ноль не опускаем, чтобы по истории
   // нельзя было вычислить шпиона. Чистый рандом втроём повторяет шпиона в 1/3 раундов.
   // log — шпионы прошлых раундов (включая прерванные), последний раунд в конце.
-  function pickSpies(cands, n, log) {
+  // more(id) — игрок сам попросил «чаще быть шпионом»: вес ×3 (с учётом памяти выходит ~×1,5–2).
+  function pickSpies(cands, n, log, more = () => false) {
     const recent = log.slice().reverse();
     const ago = (id) => { const i = recent.findIndex((s) => s.includes(id)); return i < 0 ? 4 : Math.min(i + 1, 4); };
-    const pool = cands.map((id) => ({ id, w: ago(id) }));
+    const pool = cands.map((id) => ({ id, w: ago(id) * (more(id) ? 3 : 1) }));
     const out = [];
     while (out.length < n && pool.length) {
       const total = pool.reduce((t, x) => t + x.w, 0);
@@ -896,6 +897,15 @@
     ui.assocEdit = null;
     if (text && text !== last.t) publish('a/' + me(), { round: sp.round, list: [...list.slice(0, -1), { ...last, t: text, ed: Date.now() }] });
     else render();
+  }
+
+  // «Хочу чаще быть шпионом»: настройка устройства (localStorage), в лобби — x/<pid>.
+  // В интерфейсе её видит только сам игрок.
+  function syncSpyPref() {
+    if (!conn || !conn.joined || !session) return;
+    const want = !!ls.get('bmzk:spymore', false);
+    const cur = store['x/' + me()];
+    if (!!(cur && cur.more) !== want && (want || cur)) publish('x/' + me(), { more: want });
   }
 
   function spyStartVote() { const sp = spyRound(); if (amHost() && sp && sp.phase === 'talk') publish('spy', { ...sp, phase: 'vote' }); }
@@ -1053,6 +1063,7 @@
     spyn: (el) => setSpyCfg({ spies: +el.dataset.n }),
     spyhint: (el) => setSpyCfg({ hint: !!el.checked }),
     spyhide: (el) => setSpyCfg({ hide: !!el.checked }),
+    spymore: (el) => { ls.set('bmzk:spymore', !!el.checked); syncSpyPref(); render(); },
     spass: (el) => spyPass(el.dataset.pid || ''),
     svote: spyStartVote,
     sready: spyToggleReady,
@@ -1427,6 +1438,10 @@
         </div>
         <label class="check"><input type="checkbox" data-act="spyhint" ${cfg.hint ? 'checked' : ''} ${dis}> Шпион знает тему (так ему проще не спалиться)</label>
         <label class="check"><input type="checkbox" data-act="spyhide" ${cfg.hide ? 'checked' : ''} ${dis}> Прятать карточку — открывать, только пока держишь (если сидите рядом и видите экраны друг друга)</label>
+        <div class="mypref">
+          <label class="check"><input type="checkbox" data-act="spymore" ${ls.get('bmzk:spymore', false) ? 'checked' : ''}> 🕵️ Хочу чаще быть шпионом</label>
+          <p class="muted small">Шанс примерно в 1,5–2 раза выше. Эту галочку видишь только ты — остальным ничего не показывается.</p>
+        </div>
         ${host
           ? `<button class="primary wide" data-act="start" ${act.length < 3 ? 'disabled' : ''}>🕵️ Начать раунд</button>${act.length < 3 ? '<p class="muted small">Нужно хотя бы 3 игрока.</p>' : ''}`
           : `<p class="muted">Ждём, пока ${hp ? esc(hp.name) : 'хост'} 👑 начнёт раунд…</p>`}
@@ -1737,6 +1752,7 @@
       renderQueued = false;
       try { spyTick(); } catch (e) { console.error(e); }
       try { spyFlashCheck(); } catch (e) { console.error(e); }
+      try { syncSpyPref(); } catch (e) { console.error(e); }
       render();
     });
   }

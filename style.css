@@ -371,3 +371,7 @@ button.aedit { padding: 2px 8px; font-size: 14px; line-height: 1.2; }
 .aedit-row { gap: 6px; }
 .aedit-row input { flex: 1 1 100%; min-width: 0; padding: 6px 10px; font-size: 15px; }
 .aedit-row button.primary { flex: 1 1 auto; }
+
+/* личная настройка «чаще шпионом» — отделена от настроек хоста */
+.mypref { display: flex; flex-direction: column; gap: 4px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.mypref .small { padding-left: 30px; }
