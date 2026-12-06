@@ -821,7 +821,8 @@
     // Своё слово хост знает — шпионом ему быть нельзя.
     const cands = cfg.theme === 'custom' ? parts.filter((id) => id !== me()) : parts;
     const n = Math.max(1, Math.min(cfg.spies, Math.floor((parts.length - 1) / 2)));
-    const spies = shuffle(cands.slice()).slice(0, n);
+    const spyLog = score.spyLog || Object.keys(score.hist || {}).map(Number).sort((x, y) => x - y).map((r) => score.hist[r].spies || []);
+    const spies = pickSpies(cands, n, spyLog);
     const st = gstate();
     const round = (st.round || 0) + 1;
     const first = parts[randInt(parts.length)];
@@ -829,7 +830,26 @@
     publish('state', { ...st, phase: 'spy', round, order: ordered().map((p) => p.id), hostId: st.hostId || me() });
     publish('spy', { round, word, theme, hint: !!cfg.hint, hide: !!cfg.hide, spies, order: parts, first, phase: 'talk', out: [], vr: 1, last: null, winner: null });
     publish('turn', { round, pid: first, c: 1 });
-    publish('score', { ...score, recent: [...(score.recent || []), word].slice(-60) });
+    publish('score', { ...score, recent: [...(score.recent || []), word].slice(-60), spyLog: [...spyLog, spies].slice(-20) });
+  }
+
+  // Шпион случайный, но с памятью: кто был шпионом в прошлом раунде — шанс в 4 раза
+  // меньше, позапрошлом — в 2 раза, и т.д. В ноль не опускаем, чтобы по истории
+  // нельзя было вычислить шпиона. Чистый рандом втроём повторяет шпиона в 1/3 раундов.
+  // log — шпионы прошлых раундов (включая прерванные), последний раунд в конце.
+  function pickSpies(cands, n, log) {
+    const recent = log.slice().reverse();
+    const ago = (id) => { const i = recent.findIndex((s) => s.includes(id)); return i < 0 ? 4 : Math.min(i + 1, 4); };
+    const pool = cands.map((id) => ({ id, w: ago(id) }));
+    const out = [];
+    while (out.length < n && pool.length) {
+      const total = pool.reduce((t, x) => t + x.w, 0);
+      let r = (crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32) * total;
+      let k = 0;
+      while (k < pool.length - 1 && (r -= pool[k].w) >= 0) k++;
+      out.push(pool.splice(k, 1)[0].id);
+    }
+    return out;
   }
 
   // С кого начинается круг: first, а если он выбыл — следующий живой после него.
