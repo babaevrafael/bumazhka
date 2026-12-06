@@ -63,7 +63,7 @@ body {
   padding: 12px 16px calc(40px + env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 20px;
 }
 h1, h2, h3 { margin: 0; line-height: 1.2; }
 h2 { font-size: 18px; }
@@ -323,6 +323,17 @@ label.check input { width: 20px; height: 20px; flex: none; accent-color: var(--p
 .turncard.mine .vote { background: rgba(255,255,255,.15); color: #fff; border-color: rgba(255,255,255,.5); }
 .vote.on, .turncard.mine .vote.on { background: var(--note); color: var(--note-fg); border-color: transparent; }
 .lastres { border-color: var(--warn); }
+
+/* итог раунда «Шпиона»: зелёный — шпиона поймали, красный — шпион победил */
+.banner.civwin, .banner.spywin { color: var(--fg); border-width: 2px; }
+.banner.civwin { background: color-mix(in srgb, var(--ok) 14%, var(--card)); border-color: var(--ok); }
+.banner.spywin { background: color-mix(in srgb, var(--bad) 14%, var(--card)); border-color: var(--bad); }
+.guessres {
+  align-self: flex-start; padding: 8px 14px; border-radius: 10px;
+  font-weight: 700; font-size: 17px; color: #fff; overflow-wrap: anywhere;
+}
+.guessres.ok { background: var(--ok); }
+.guessres.bad { background: var(--bad); }
 
 .spycard { gap: 8px; }
 .spycard.out { opacity: .55; }

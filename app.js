@@ -1536,9 +1536,14 @@
         spyleft: 'Шпион вышел из игры.',
       }[sp.reason] || '';
       const canGrant = host && sp.guess && (sp.reason === 'caught' || sp.reason === 'wrongguess');
+      const guessed = sp.reason === 'early' || sp.reason === 'lastguess';
+      const guessRes = sp.guess
+        ? `<div class="guessres ${guessed ? 'ok' : 'bad'}">${guessed ? '✅' : '❌'} ${who} ${guessed ? 'угадал(а)' : 'не угадал(а)'}: «${esc(sp.guess)}»</div>`
+        : '';
       return ['spystatus', `
-        <section class="card banner">
+        <section class="card banner ${sp.winner === 'spies' ? 'spywin' : 'civwin'}">
           <h2>${sp.winner === 'spies' ? `🕵️ ${many ? 'Победили шпионы' : 'Победил шпион'}!` : `🎉 ${many ? 'Шпионов поймали' : 'Шпиона поймали'}!`}</h2>
+          ${guessRes}
           <p>Слово: <b>${esc(sp.word)}</b> <span class="small">(${themeLine(sp)})</span></p>
           <p>${many ? 'Шпионы' : 'Шпион'}: ${spiesTxt}</p>
           <p class="small">${reason}</p>
