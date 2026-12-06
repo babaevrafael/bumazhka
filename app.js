@@ -47,7 +47,7 @@
   let conn = null;
   let store = {};
   const drafts = {};
-  const ui = { screen: 'start', tab: 'create', error: '', busy: false, editingWord: false, filling: null, wordError: '', ask: null, claim: null, spyGuessing: false };
+  const ui = { screen: 'start', tab: 'create', error: '', busy: false, editingWord: false, filling: null, wordError: '', ask: null, claim: null, spyGuessing: false, assocEdit: null };
   let timers = [];
   let lastTurn = null;
   // Когда мы последний раз слышали игрока — по НАШИМ часам. Метке ts из сообщения
@@ -885,6 +885,19 @@
     publish('turn', { round: sp.round, ...spyNextTurn(sp, expected) });
   }
 
+  // Исправить свою последнюю ассоциацию (опечатка, передумал) — пока раунд идёт.
+  function spyCanEdit(sp = spyRound()) { return !!sp && sp.phase !== 'over' && inSpyRound(me(), sp) && !sp.out.includes(me()) && assocs(me()).length > 0; }
+  function spyEditAssoc() {
+    const sp = spyRound();
+    if (!spyCanEdit(sp)) { ui.assocEdit = null; render(); return; }
+    const list = assocs(me());
+    const last = list[list.length - 1];
+    const text = String(drafts.assocedit || '').trim().slice(0, 40);
+    ui.assocEdit = null;
+    if (text && text !== last.t) publish('a/' + me(), { round: sp.round, list: [...list.slice(0, -1), { ...last, t: text, ed: Date.now() }] });
+    else render();
+  }
+
   function spyStartVote() { const sp = spyRound(); if (amHost() && sp && sp.phase === 'talk') publish('spy', { ...sp, phase: 'vote' }); }
 
   // «Готов голосовать»: r/<pid> = {round, vr, ready}. Набралось большинство живых —
@@ -1048,6 +1061,9 @@
     vote: (el) => spyCastVote(el.dataset.pid),
     sguess: () => { ui.spyGuessing = true; drafts.spyguess = ''; render(); focusSoon('spyguess'); },
     sguessCancel: () => { ui.spyGuessing = false; render(); },
+    aedit: () => { const l = assocs(me()); if (!l.length) return; ui.assocEdit = gstate().round; drafts.assocedit = l[l.length - 1].t; render(); focusSoon('assocedit'); },
+    aeditSave: () => spyEditAssoc(),
+    aeditCancel: () => { ui.assocEdit = null; render(); },
     sguessSend: spySendGuess,
     sgrant: spyGrant,
     sagain: startSpy,
@@ -1628,11 +1644,19 @@
       if (sp.phase === 'vote' && !out && spyVote(id, sp)) badges += '<span class="badge">✓ голос</span>';
       if (sp.phase === 'talk' && !out && spyReady(id, sp)) badges += '<span class="badge">✋ готов(а)</span>';
       const list = assocs(id);
-      const as = list.length ? list.map((a) => `<span class="assoc" title="круг ${a.c}">${esc(a.t)}</span>`).join('') : '<span class="muted small">—</span>';
+      let as = list.length ? list.map((a) => `<span class="assoc" title="круг ${a.c}${a.ed ? ' · исправлено' : ''}">${esc(a.t)}</span>`).join('') : '<span class="muted small">—</span>';
+      const editing = isMe && ui.assocEdit === sp.round && spyCanEdit(sp);
+      if (isMe && !editing && spyCanEdit(sp)) as += '<button class="small ghost aedit" data-act="aedit" title="Исправить последнюю ассоциацию">✏️</button>';
+      const editRow = editing ? `
+          <div class="row aedit-row">
+            <input id="assocedit" maxlength="40" autocomplete="off" placeholder="Исправленная ассоциация" data-enter="aeditSave">
+            <button class="small primary" data-act="aeditSave">Сохранить</button>
+            <button class="small ghost" data-act="aeditCancel" title="Отмена">✕</button>
+          </div>` : '';
       return `
         <div class="pcard spycard ${isMe ? 'me' : ''} ${talking ? 'turn' : ''} ${out ? 'out' : ''}" data-pid="${id}">
           <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span><span class="nm">${esc(p.name)}</span>${isMe ? '<span class="muted small">(ты)</span>' : ''}${talking ? ' 🎤' : ''}</div>
-          <div class="assocs">${as}</div>
+          <div class="assocs">${as}</div>${editRow}
           ${badges ? `<div class="acts">${badges}</div>` : ''}
         </div>`;
     }).join('');
@@ -1680,11 +1704,12 @@
     if (!sp) return;
     for (const id of sp.order) {
       const list = assocs(id);
-      const key = sp.round + ':' + id + ':' + list.length;
+      const a = list[list.length - 1];
+      const key = sp.round + ':' + id + ':' + list.length + ':' + ((a && a.ed) || 0);
       if (!list.length || flashSeen.has(key)) continue;
       flashSeen.add(key);
-      const a = list[list.length - 1];
-      if (a.at && Math.abs(Date.now() - a.at) < 15000) flashQueue.push({ name: nameOf(id), text: a.t, mine: id === me() });
+      const at = a.ed || a.at;
+      if (at && Math.abs(Date.now() - at) < 15000) flashQueue.push({ name: nameOf(id), text: a.t, mine: id === me(), ed: !!a.ed });
     }
     if (flashQueue.length && !flashTimer) flashNext();
   }
@@ -1692,7 +1717,7 @@
     clearTimeout(flashTimer); flashTimer = 0;
     const f = flashQueue.shift();
     if (!f) { $flash.classList.remove('show'); return; }
-    $flash.innerHTML = `<div class="who">💬 ${esc(f.mine ? 'Ты' : f.name)}</div><div class="what">${esc(f.text)}</div>`;
+    $flash.innerHTML = `<div class="who">${f.ed ? '✏️' : '💬'} ${esc(f.mine ? 'Ты' : f.name)}${f.ed ? ' исправил(а)' : ''}</div><div class="what">${esc(f.text)}</div>`;
     $flash.classList.add('show');
     flashTimer = setTimeout(flashNext, flashQueue.length ? 2000 : 3500);
   }

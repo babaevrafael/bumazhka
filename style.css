@@ -354,3 +354,9 @@ button.ready-on { background: var(--ok); color: #fff; border-color: transparent;
 #flash.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; cursor: pointer; }
 #flash .who { font-size: 14px; color: var(--muted); font-weight: 650; }
 #flash .what { font-size: 30px; font-weight: 800; line-height: 1.15; overflow-wrap: anywhere; }
+
+/* исправить свою последнюю ассоциацию */
+button.aedit { padding: 2px 8px; font-size: 14px; line-height: 1.2; }
+.aedit-row { gap: 6px; }
+.aedit-row input { flex: 1 1 100%; min-width: 0; padding: 6px 10px; font-size: 15px; }
+.aedit-row button.primary { flex: 1 1 auto; }
