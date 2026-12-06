@@ -334,3 +334,23 @@ label.check input { width: 20px; height: 20px; flex: none; accent-color: var(--p
 .score.me { border-color: var(--primary); }
 .readycard .row { gap: 10px; }
 button.ready-on { background: var(--ok); color: #fff; border-color: transparent; font-weight: 650; }
+
+/* открытая карточка «Шпиона» (по умолчанию: играем онлайн, прятать незачем) */
+.opencard {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 10px; text-align: center; border-radius: 12px; padding: 18px 14px; min-height: 120px;
+  border: 2px solid var(--primary);
+}
+.opencard .sticky { min-width: 70%; font-size: 26px; transform: rotate(-1.5deg); }
+
+/* новая ассоциация крупно у всех */
+#flash {
+  position: fixed; left: 50%; top: calc(16px + env(safe-area-inset-top)); z-index: 50;
+  transform: translate(-50%, -16px); opacity: 0; pointer-events: none; transition: .2s;
+  background: var(--card); color: var(--fg); border: 3px solid var(--primary); border-radius: 16px;
+  padding: 12px 22px 14px; text-align: center; box-shadow: 0 10px 30px rgba(0,0,0,.25);
+  max-width: calc(100% - 32px); min-width: 200px;
+}
+#flash.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; cursor: pointer; }
+#flash .who { font-size: 14px; color: var(--muted); font-weight: 650; }
+#flash .what { font-size: 30px; font-weight: 800; line-height: 1.15; overflow-wrap: anywhere; }

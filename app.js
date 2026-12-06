@@ -772,7 +772,7 @@
   const SPY = window.SPY_WORDS || {};
   const SPY_THEMES = Object.keys(SPY);
   const gameOf = () => gstate().game || 'paper';
-  const spyCfg = () => ({ theme: 'any', spies: 1, hint: true, ...(gstate().spyCfg || {}) });
+  const spyCfg = () => ({ theme: 'any', spies: 1, hint: true, hide: false, ...(gstate().spyCfg || {}) });
   const randInt = (n) => crypto.getRandomValues(new Uint32Array(1))[0] % n;
   function spyRound() { const s = store.spy; return gstate().phase === 'spy' && s && s.round === gstate().round ? s : null; }
   function spyAlive(sp = spyRound()) { return sp ? sp.order.filter((id) => pById(id) && !sp.out.includes(id)) : []; }
@@ -827,7 +827,7 @@
     const first = parts[randInt(parts.length)];
     drafts.spyword = ''; drafts.assoc = ''; drafts.spyguess = ''; ui.spyGuessing = false;
     publish('state', { ...st, phase: 'spy', round, order: ordered().map((p) => p.id), hostId: st.hostId || me() });
-    publish('spy', { round, word, theme, hint: !!cfg.hint, spies, order: parts, first, phase: 'talk', out: [], vr: 1, last: null, winner: null });
+    publish('spy', { round, word, theme, hint: !!cfg.hint, hide: !!cfg.hide, spies, order: parts, first, phase: 'talk', out: [], vr: 1, last: null, winner: null });
     publish('turn', { round, pid: first, c: 1 });
     publish('score', { ...score, recent: [...(score.recent || []), word].slice(-60) });
   }
@@ -859,7 +859,7 @@
     lastPassAt = Date.now();
     if (expected && expected === me()) {
       const text = String(drafts.assoc || '').trim().slice(0, 40);
-      if (text) publish('a/' + me(), { round: sp.round, list: [...assocs(me()), { c: (t && t.c) || 1, t: text }] });
+      if (text) publish('a/' + me(), { round: sp.round, list: [...assocs(me()), { c: (t && t.c) || 1, t: text, at: Date.now() }] });
       drafts.assoc = '';
     }
     publish('turn', { round: sp.round, ...spyNextTurn(sp, expected) });
@@ -1019,6 +1019,7 @@
     spytheme: (el) => setSpyCfg({ theme: el.dataset.theme }),
     spyn: (el) => setSpyCfg({ spies: +el.dataset.n }),
     spyhint: (el) => setSpyCfg({ hint: !!el.checked }),
+    spyhide: (el) => setSpyCfg({ hide: !!el.checked }),
     spass: (el) => spyPass(el.dataset.pid || ''),
     svote: spyStartVote,
     sready: spyToggleReady,
@@ -1389,6 +1390,7 @@
           <button data-act="spyn" data-n="2" class="${cfg.spies === 2 ? 'on' : ''}" ${dis}>🕵️🕵️ Два<span class="sub">от 5 игроков</span></button>
         </div>
         <label class="check"><input type="checkbox" data-act="spyhint" ${cfg.hint ? 'checked' : ''} ${dis}> Шпион знает тему (так ему проще не спалиться)</label>
+        <label class="check"><input type="checkbox" data-act="spyhide" ${cfg.hide ? 'checked' : ''} ${dis}> Прятать карточку — открывать, только пока держишь (если сидите рядом и видите экраны друг друга)</label>
         ${host
           ? `<button class="primary wide" data-act="start" ${act.length < 3 ? 'disabled' : ''}>🕵️ Начать раунд</button>${act.length < 3 ? '<p class="muted small">Нужно хотя бы 3 игрока.</p>' : ''}`
           : `<p class="muted">Ждём, пока ${hp ? esc(hp.name) : 'хост'} 👑 начнёт раунд…</p>`}
@@ -1401,7 +1403,7 @@
         <details>
           <summary>Как играть в «Шпиона»</summary>
           <ol>
-            <li>Всем, кроме шпиона, показывается одно и то же слово. Шпион видит только «🕵️ Ты шпион».</li>
+            <li>Всем, кроме шпиона, показывается одно и то же слово. Шпион видит только «🕵️ Ты шпион». Если сидите рядом, хост может включить «Прятать карточку».</li>
             <li>По кругу каждый называет одну ассоциацию к слову — так, чтобы свои поняли, что ты в теме, а шпион не догадался, что за слово.</li>
             <li>Шпион слова не знает: слушает ассоциации и старается не выдать себя.</li>
             <li>Догадался, кто шпион? Жми «✋ Готов голосовать». Когда готовых станет большинство, голосование начнётся само (хост может запустить и раньше). Выбывает тот, за кого больше голосов; при ничьей — ещё круг.</li>
@@ -1438,6 +1440,7 @@
     const secret = spy
       ? `<div class="role-spy">🕵️ Ты шпион!</div><div class="small">${sp.hint && sp.theme ? `Тема: ${themeLine(sp)}` : 'Слова не знаешь — слушай ассоциации'}</div>`
       : `<div class="sticky">${esc(sp.word)}</div><div class="small">Тема: ${themeLine(sp)}</div>`;
+    if (!sp.hide) return ['spycard-' + sp.round, `<section class="card"><div class="opencard">${secret}</div></section>`];
     return ['spycard-' + sp.round, `
       <section class="card reveal-card">
         <div class="reveal" data-hold>
@@ -1642,6 +1645,38 @@
     return out.filter(Boolean);
   }
 
+  // Новая ассоциация — крупно на пару секунд у всех, чтобы не искать её глазами.
+  // Старые (пришли при входе/переподключении) не показываем: смотрим на время записи.
+  const flashSeen = new Set();
+  const flashQueue = [];
+  let flashTimer = 0;
+  const $flash = document.createElement('div');
+  $flash.id = 'flash';
+  $flash.setAttribute('aria-live', 'polite');
+  document.body.append($flash);
+  $flash.addEventListener('click', () => flashNext());
+  function spyFlashCheck() {
+    const sp = gstate().phase === 'spy' && spyRound();
+    if (!sp) return;
+    for (const id of sp.order) {
+      const list = assocs(id);
+      const key = sp.round + ':' + id + ':' + list.length;
+      if (!list.length || flashSeen.has(key)) continue;
+      flashSeen.add(key);
+      const a = list[list.length - 1];
+      if (a.at && Math.abs(Date.now() - a.at) < 15000) flashQueue.push({ name: nameOf(id), text: a.t, mine: id === me() });
+    }
+    if (flashQueue.length && !flashTimer) flashNext();
+  }
+  function flashNext() {
+    clearTimeout(flashTimer); flashTimer = 0;
+    const f = flashQueue.shift();
+    if (!f) { $flash.classList.remove('show'); return; }
+    $flash.innerHTML = `<div class="who">💬 ${esc(f.mine ? 'Ты' : f.name)}</div><div class="what">${esc(f.text)}</div>`;
+    $flash.classList.add('show');
+    flashTimer = setTimeout(flashNext, flashQueue.length ? 2000 : 3500);
+  }
+
   // Перерисовываем только изменившиеся блоки, чтобы не сбивать ввод.
   let renderQueued = false;
   function scheduleRender() {
@@ -1651,6 +1686,7 @@
     queueMicrotask(() => {
       renderQueued = false;
       try { spyTick(); } catch (e) { console.error(e); }
+      try { spyFlashCheck(); } catch (e) { console.error(e); }
       render();
     });
   }
