@@ -454,6 +454,13 @@
     return first ? first.id : h ? h.id : null;
   }
   const amHost = () => hostId() === me();
+  // Режим зрителя: wt/<pid> = {on}. Зрителей не берём в новые раунды; кто уже играет
+  // в текущем раунде — доигрывает его.
+  function isWatcher(pid) { const w = store['wt/' + pid]; return !!(w && w.on); }
+  const isPlayer = (p) => isActive(p) && !isWatcher(p.id);
+  // Участвует ли в текущем раунде «Кто я?» (загадывает/угадывает или ему уже вписали слово).
+  function inPaperRound(pid) { return (gstate().assign || {})[pid] !== undefined || !!wordFor(pid); }
+  const paperShown = (p) => !isWatcher(p.id) || inPaperRound(p.id);
   function wordFor(pid) { const w = store['w/' + pid]; return w && w.round === gstate().round && w.word ? w : null; }
   function statusOf(pid) { const s = store['s/' + pid]; return s && s.round === gstate().round && s.result ? s : null; }
   function turnPid() { const t = store.turn; return t && t.round === gstate().round ? t.pid : null; }
@@ -639,6 +646,20 @@
     catch { prompt('Скопируй приглашение:', text + ' ' + url); }
   }
 
+  function toggleWatch(pid) {
+    if (pid !== me() && !amHost()) return;
+    const p = pById(pid);
+    if (!p) return;
+    const on = !isWatcher(pid);
+    publish('wt/' + pid, { on });
+    const st = gstate();
+    const inRound = st.phase === 'game' ? (st.assign || {})[pid] !== undefined : st.phase === 'spy' && inSpyRound(pid);
+    const who = pid === me() ? 'Ты' : p.name;
+    toast(on
+      ? (inRound ? `👀 ${who} доиграет этот раунд, а со следующего — зритель` : `👀 ${who} теперь зритель`)
+      : (st.phase === 'spy' && !inRound ? `🎮 ${who} сыграет со следующего раунда` : `🎮 ${who} снова в игре`));
+  }
+
   function setMode(mode) { if (amHost()) publish('state', { ...gstate(), mode }); }
 
   function movePlayer(pid, dir) {
@@ -664,8 +685,8 @@
 
   function startRound() {
     if (!amHost()) return;
-    const parts = ordered().filter(isActive);
-    if (parts.length < 2) return toast('Нужно хотя бы 2 игрока в сети');
+    const parts = ordered().filter(isPlayer);
+    if (parts.length < 2) return toast('Нужно хотя бы 2 игрока в сети (не считая зрителей)');
     const st = gstate();
     const ids = parts.map((p) => p.id);
     const cyc = st.mode === 'random' ? shuffle(ids.slice()) : ids.slice();
@@ -804,8 +825,8 @@
   function startSpy() {
     if (!amHost()) return;
     const cfg = spyCfg();
-    const parts = ordered().filter(isActive).map((p) => p.id);
-    if (parts.length < 3) return toast('Для «Шпиона» нужно хотя бы 3 игрока');
+    const parts = ordered().filter(isPlayer).map((p) => p.id);
+    if (parts.length < 3) return toast('Для «Шпиона» нужно хотя бы 3 игрока (не считая зрителей)');
     const score = store.score || { hist: {}, recent: [] };
     let word, theme = null;
     if (cfg.theme === 'custom') {
@@ -1052,6 +1073,8 @@
     claimNo: () => claimAnswer(false),
     share: shareInvite,
     device: shareDevice,
+    watch: () => toggleWatch(me()),
+    watchp: (el) => toggleWatch(el.dataset.pid),
     leave: leaveRoom,
     mode: (el) => setMode(el.dataset.mode),
     up: (el) => movePlayer(el.dataset.pid, -1),
@@ -1168,21 +1191,23 @@
     const ord = ordered();
     const host = hostId();
     const canEdit = amHost();
+    const nw = ord.filter((p) => isWatcher(p.id)).length;
     const items = ord.map((p, i) => `
-      <li class="${p.id === me() ? 'me' : ''}">
+      <li class="${p.id === me() ? 'me' : ''} ${isWatcher(p.id) ? 'watcher' : ''}">
         <span class="num">${i + 1}</span>
         <span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span>
-        <span class="pname">${esc(p.name)}${p.id === me() ? ' <span class="muted">(ты)</span>' : ''}${p.id === host ? ' 👑' : ''}</span>${tomBadge(p.id)}
+        <span class="pname">${esc(p.name)}${p.id === me() ? ' <span class="muted">(ты)</span>' : ''}${p.id === host ? ' 👑' : ''}${isWatcher(p.id) ? ' <span title="зритель">👀</span>' : ''}</span>${tomBadge(p.id)}
         ${canEdit ? `
+          <button class="icon ${isWatcher(p.id) ? 'on' : ''}" data-act="watchp" data-pid="${p.id}" aria-label="Зритель" title="${isWatcher(p.id) ? 'Вернуть в игру' : 'Сделать зрителем'}">👀</button>
           <button class="icon" data-act="up" data-pid="${p.id}" ${i === 0 ? 'disabled' : ''} aria-label="Выше">↑</button>
           <button class="icon" data-act="down" data-pid="${p.id}" ${i === ord.length - 1 ? 'disabled' : ''} aria-label="Ниже">↓</button>
           ${p.id !== me() ? `<button class="icon danger" data-act="kick" data-pid="${p.id}" aria-label="Удалить">✕</button>` : '<span style="width:34px"></span>'}` : ''}
       </li>`).join('');
     return ['players', `
       <section class="card">
-        <div class="row between"><h2>Игроки · ${ord.length}</h2><span class="muted small">пароль: <b>${esc(session.pass)}</b></span></div>
+        <div class="row between"><h2>Игроки · ${ord.length - nw}${nw ? ` <span class="muted small">+ 👀 ${nw}</span>` : ''}</h2><span class="muted small">пароль: <b>${esc(session.pass)}</b></span></div>
         <ol class="plist">${items}</ol>
-        <p class="muted small">${canEdit ? 'Расставь игроков так, как вы сидите по кругу (или как угодно) — стрелками.' : 'Порядок расставляет хост 👑.'} Кто отошёл (жёлтый) — всё равно играет, серых в раунд не берём.</p>
+        <p class="muted small">${canEdit ? 'Расставь игроков так, как вы сидите по кругу (или как угодно) — стрелками.' : 'Порядок расставляет хост 👑.'} Кто отошёл (жёлтый) — всё равно играет, серых и зрителей 👀 в раунд не берём.</p>
         <button class="small" data-act="share">🔗 Пригласить друзей</button>
       </section>`];
   }
@@ -1190,10 +1215,11 @@
   function viewMode() {
     const st = gstate();
     const host = amHost();
-    const act = ordered().filter(isActive);
+    const act = ordered().filter(isPlayer);
     const i = act.findIndex((p) => p.id === me());
     let preview = '';
-    if (st.mode === 'random') preview = 'Кому загадываешь — узнаешь после старта.';
+    if (isWatcher(me())) preview = 'Ты зритель 👀 — в раунде не участвуешь.';
+    else if (st.mode === 'random') preview = 'Кому загадываешь — узнаешь после старта.';
     else if (act.length >= 2 && i >= 0) {
       const n = act.length;
       const t = act[st.mode === 'prev' ? (i - 1 + n) % n : (i + 1) % n];
@@ -1233,7 +1259,9 @@
     const assign = st.assign || {};
     const target = assign[me()];
     let body;
-    if (!target) {
+    if (!target && isWatcher(me()) && !wordFor(me())) {
+      body = `<p>👀 Ты зритель: видишь все слова, но сам(а) не играешь. Не подсказывай 🤫</p>`;
+    } else if (!target) {
       body = `<p>Ты зашёл(ла) посреди раунда. Слово тебе впишут прямо на карточке, а загадывать сам(а) будешь со следующего раунда.</p>`;
     } else if (!pById(target)) {
       body = `<p>Игрок, которому ты загадывал(а), вышел из лобби. Отдыхай 🙂</p>`;
@@ -1268,7 +1296,7 @@
 
   function viewProgress() {
     const assign = gstate().assign || {};
-    const all = players().map((p) => p.id);
+    const all = players().filter(paperShown).map((p) => p.id);
     const done = all.filter((id) => wordFor(id)).length;
     const waiting = Object.keys(assign).filter((s) => pById(s) && pById(assign[s]) && !wordFor(assign[s])).map(nameOf);
     return ['progress', `<p class="muted small" style="margin:-6px 4px 0">Загадано ${done} из ${all.length}${waiting.length ? ` · ждём: ${waiting.map(esc).join(', ')}` : ''}</p>`];
@@ -1375,10 +1403,13 @@
 
   function viewBoard() {
     const groups = dupGroups();
-    return ['board', `<div class="board">${ordered().map((p) => viewCard(p, groups)).join('')}</div>`];
+    const watchers = ordered().filter((p) => !paperShown(p));
+    return ['board', `<div class="board">${ordered().filter(paperShown).map((p) => viewCard(p, groups)).join('')}</div>
+      ${watchers.length ? `<p class="muted small" style="margin:8px 4px 0">👀 Зрители: ${watchers.map((p) => esc(p.name)).join(', ')}</p>` : ''}`];
   }
 
   function viewNotes() {
+    if (!inPaperRound(me()) && isWatcher(me())) return null;
     return ['notes-' + gstate().round, `
       <section class="card">
         <div class="row between"><h2>📝 Мои заметки</h2><button class="small ghost" data-act="clearNotes">Стереть</button></div>
@@ -1416,7 +1447,7 @@
     const cfg = spyCfg();
     const host = amHost();
     const dis = host ? '' : 'disabled';
-    const act = ordered().filter(isActive);
+    const act = ordered().filter(isPlayer);
     const chip = (id, label) => `<button class="chipbtn ${cfg.theme === id ? 'on' : ''}" data-act="spytheme" data-theme="${id}" ${dis}>${label}</button>`;
     const hp = pById(hostId());
     return ['spysetup', `
@@ -1485,7 +1516,17 @@
   function viewSpyCard() {
     const sp = spyRound();
     if (!inSpyRound(me(), sp)) {
-      return ['spycard', '<section class="card"><p>Раунд уже идёт — ты в нём зритель. Сыграешь со следующего 🙂</p></section>'];
+      if (!isWatcher(me())) return ['spycard', '<section class="card"><p>Раунд уже идёт — ты в нём зритель. Сыграешь со следующего 🙂</p></section>'];
+      const spiesTxt = sp.spies.map((id) => esc(nameOf(id))).join(' и ');
+      return ['spycard-w' + sp.round, `
+        <section class="card">
+          <div class="opencard">
+            <div class="sticky">${esc(sp.word)}</div>
+            <div class="small">Тема: ${themeLine(sp)}</div>
+            <div class="role-watch">🕵️ ${sp.spies.length > 1 ? 'Шпионы' : 'Шпион'}: <b>${spiesTxt}</b></div>
+          </div>
+          <p class="muted small">👀 Ты зритель — видишь всё. Не подсказывай 🤫</p>
+        </section>`];
     }
     const spy = isSpy(me(), sp);
     const secret = spy
@@ -1705,7 +1746,9 @@
     else if (st.phase === 'spy' && spyRound()) out.push(viewSpyCard(), viewSpyMe(), viewSpyStatus(), viewSpyBoard(), viewScores(), viewSpyHost());
     else if (gameOf() === 'spy') out.push(viewPlayers(), viewGamePick(), viewSpySetup(), viewScores(), viewSpyRules());
     else out.push(viewPlayers(), viewGamePick(), viewMode(), viewRules());
-    out.push(['device', `<div class="device-row"><button class="small ghost" data-act="device">📱 Продолжить на другом устройстве</button></div>`]);
+    out.push(['device', `<div class="device-row">
+      <button class="small ghost ${isWatcher(me()) ? 'watch-on' : ''}" data-act="watch">${isWatcher(me()) ? '🎮 Вернуться в игру' : '👀 Стать зрителем'}</button>
+      <button class="small ghost" data-act="device">📱 Продолжить на другом устройстве</button></div>`]);
     return out.filter(Boolean);
   }
 

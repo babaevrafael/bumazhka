@@ -375,3 +375,11 @@ button.aedit { padding: 2px 8px; font-size: 14px; line-height: 1.2; }
 /* личная настройка «чаще шпионом» — отделена от настроек хоста */
 .mypref { display: flex; flex-direction: column; gap: 4px; padding-top: 10px; border-top: 1px dashed var(--line); }
 .mypref .small { padding-left: 30px; }
+
+/* режим зрителя */
+.plist li.watcher .pname { color: var(--muted); }
+.badge.watch { font-size: 12px; padding: 2px 7px; white-space: nowrap; }
+.plist button.icon.on { border-color: var(--primary); outline: 2px solid var(--primary); outline-offset: -2px; }
+.device-row { flex-wrap: wrap; gap: 8px; }
+.device-row button.watch-on { color: var(--primary); border-color: var(--primary); font-weight: 650; }
+.role-watch { font-size: 16px; }
