@@ -383,3 +383,29 @@ button.aedit { padding: 2px 8px; font-size: 14px; line-height: 1.2; }
 .device-row { flex-wrap: wrap; gap: 8px; }
 .device-row button.watch-on { color: var(--primary); border-color: var(--primary); font-weight: 650; }
 .role-watch { font-size: 16px; }
+
+/* помидорный щит: отскок */
+.shield-pop {
+  position: absolute; pointer-events: none; z-index: 45; transform: translate(-50%, -50%);
+  display: flex; flex-direction: column; align-items: center; animation: shieldpop 1.1s ease-out forwards;
+}
+.shield-pop .s { font-size: 70px; line-height: 1; }
+.shield-pop .b {
+  font-weight: 900; font-size: 20px; letter-spacing: .5px; margin-top: -8px;
+  background: #fff; color: #e5383b; border: 3px solid #e5383b; border-radius: 12px; padding: 1px 10px; transform: rotate(-8deg);
+}
+@keyframes shieldpop {
+  0% { transform: translate(-50%, -50%) scale(.2); opacity: 0; }
+  15% { transform: translate(-50%, -50%) scale(1.25); opacity: 1; }
+  30% { transform: translate(-50%, -50%) scale(1); }
+  80% { opacity: 1; }
+  100% { transform: translate(-50%, -65%) scale(1); opacity: 0; }
+}
+.pcard.boing { animation: boing .5s cubic-bezier(.3, 1.6, .5, 1); }
+@keyframes boing { 0% { transform: scale(1); } 25% { transform: scale(1.08, .86); } 55% { transform: scale(.95, 1.07); } 100% { transform: scale(1); } }
+.pcard.shake { animation: shake .55s; }
+@keyframes shake {
+  0%, 100% { transform: translateX(0); } 20% { transform: translateX(-9px) rotate(-2deg); }
+  40% { transform: translateX(8px) rotate(2deg); } 60% { transform: translateX(-5px); } 80% { transform: translateX(3px); }
+}
+@media (prefers-reduced-motion: reduce) { .pcard.boing, .pcard.shake, .shield-pop { animation: none; } }

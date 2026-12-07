@@ -43,6 +43,17 @@
     del(k) { try { localStorage.removeItem(k); } catch {} },
   };
 
+  // Помидорный щит: включается секретной ссылкой ?shield=on (выключается ?shield=off),
+  // запоминается на устройстве. Помидоры, брошенные в его хозяина, отскакивают в кидавшего.
+  (() => {
+    const q = new URLSearchParams(location.search);
+    if (!q.has('shield')) return;
+    ls.set('bmzk:shield', q.get('shield') !== 'off');
+    q.delete('shield');
+    const rest = q.toString();
+    history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + location.hash);
+  })();
+
   let session = ls.get('bmzk:session');   // {code, pass, pid, name, joinedAt}
   let conn = null;
   let store = {};
@@ -347,60 +358,99 @@
     for (const k in store) if (k.startsWith('t/')) n += (store[k].counts && store[k].counts[pid]) || 0;
     return n;
   }
+  const shielded = (pid) => { const x = store['sh/' + pid]; return !!(x && x.on); };
+  function syncShield() {
+    if (!conn || !conn.joined || !session) return;
+    const want = !!ls.get('bmzk:shield', false);
+    const cur = store['sh/' + me()];
+    if (!!(cur && cur.on) !== want && (want || cur)) publish('sh/' + me(), { on: want });
+  }
   function throwTomato(pid) {
     if (!pid || pid === me() || pid !== turnPid() || gstate().phase !== 'game') return;
     if (Date.now() - throwReadySince() < THINK_MS) return;
     myThrowAt = Date.now();
+    const bounce = shielded(pid); // отскочит — засчитываем самому кидавшему
     const cur = store['t/' + me()] || {};
     const counts = { ...(cur.counts || {}) };
-    counts[pid] = (counts[pid] || 0) + 1;
-    publish('t/' + me(), { counts, last: { to: pid, id: uid(6) } });
+    const hit = bounce ? me() : pid;
+    counts[hit] = (counts[hit] || 0) + 1;
+    publish('t/' + me(), { counts, last: { to: pid, id: uid(6), bounce } });
   }
   function onTomato(from, data, live) {
     const to = data.last && data.last.to;
     if (!live || !to) return; // старые броски (retained) не анимируем
-    setTimeout(() => splat(from, to), 0); // после перерисовки, чтобы карточки были на месте
+    setTimeout(() => splat(from, to, !!data.last.bounce), 0); // после перерисовки, чтобы карточки были на месте
   }
-  function splat(from, to) {
-    if (to === me()) {
-      const o = document.createElement('div');
-      o.className = 'splat-screen';
-      o.innerHTML = `<div class="big">🍅</div><p>${esc(nameOf(from))} кинул(а) в тебя помидор!</p>`;
-      document.body.appendChild(o);
-      setTimeout(() => o.remove(), 1900);
-      try { navigator.vibrate && navigator.vibrate([60, 40, 180]); } catch {}
+  function splatScreen(text) {
+    const o = document.createElement('div');
+    o.className = 'splat-screen';
+    o.innerHTML = `<div class="big">🍅</div><p>${text}</p>`;
+    document.body.appendChild(o);
+    setTimeout(() => o.remove(), 1900);
+    try { navigator.vibrate && navigator.vibrate([60, 40, 180]); } catch {}
+  }
+  const cardOf = (pid) => document.querySelector(`.pcard[data-pid="${pid}"]`);
+  // Точка на карточке (или внизу по центру, если карточки нет — например, кидал зритель).
+  function cardPoint(pid, fy = 0.4) {
+    const c = cardOf(pid);
+    if (!c) return { x: innerWidth / 2, y: innerHeight - 40, c: null };
+    const r = c.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height * fy, c };
+  }
+  function popAt(pid, cls, html, ms) {
+    const p = cardPoint(pid);
+    if (!p.c) return;
+    const el = document.createElement('div');
+    el.className = cls;
+    el.innerHTML = html;
+    el.style.left = (p.x + scrollX) + 'px';
+    el.style.top = (p.y + scrollY) + 'px';
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), ms);
+  }
+  function jiggle(pid, cls) {
+    const c = cardOf(pid);
+    if (!c) return;
+    c.classList.remove(cls); void c.offsetWidth; c.classList.add(cls);
+    setTimeout(() => c.classList.remove(cls), 700);
+  }
+  const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches || !document.body.animate;
+  // Полёт помидора по дуге. Конечную точку берём в момент старта: карточки могли перерисовать.
+  function fly(a, b, { ms = 650, lift = 140, spin = 420, grow = 1.5 } = {}) {
+    return new Promise((done) => {
+      if (reduced() || document.hidden) return done(); // в скрытой вкладке кадры не рисуются
+      const t = document.createElement('div');
+      t.className = 'tomato-fly';
+      t.textContent = '🍅';
+      document.body.appendChild(t);
+      // Страховка: если кадры встали (вкладку свернули на лету), всё равно доигрываем дальше.
+      const safety = setTimeout(() => { t.remove(); done(); }, ms + 400);
+      const an = t.animate([
+        { transform: `translate(${a.x}px, ${a.y}px) scale(.6) rotate(0deg)` },
+        { transform: `translate(${(a.x + b.x) / 2}px, ${Math.min(a.y, b.y) - lift}px) scale(${grow}) rotate(${spin / 2}deg)`, offset: 0.5 },
+        { transform: `translate(${b.x}px, ${b.y}px) scale(1) rotate(${spin}deg)` },
+      ], { duration: ms, easing: 'ease-in' });
+      an.onfinish = () => { clearTimeout(safety); t.remove(); done(); };
+      an.oncancel = () => { clearTimeout(safety); t.remove(); done(); };
+    });
+  }
+  async function splat(from, to, bounce) {
+    if (!bounce) {
+      if (to === me()) splatScreen(`${esc(nameOf(from))} кинул(а) в тебя помидор!`);
+      if (!cardOf(to)) return;
+      await fly(cardPoint(from, 0.5), cardPoint(to));
+      popAt(to, 'splat', '💥', 1400);
+      return;
     }
-    const cardOf = (pid) => document.querySelector(`.pcard[data-pid="${pid}"]`);
-    const card = cardOf(to);
-    if (!card) return;
-    const r = card.getBoundingClientRect();
-    const f = cardOf(from);
-    const s0 = f ? f.getBoundingClientRect() : { left: innerWidth / 2, top: innerHeight - 40, width: 0, height: 0 };
-    const x0 = s0.left + s0.width / 2, y0 = s0.top + s0.height / 2;
-    const x1 = r.left + r.width / 2, y1 = r.top + r.height * 0.4;
-    const land = () => {
-      const c = cardOf(to); // карточку могли перерисовать, пока летел
-      const rr = c ? c.getBoundingClientRect() : r;
-      const sp = document.createElement('div');
-      sp.className = 'splat';
-      sp.textContent = '💥';
-      sp.style.left = (rr.left + rr.width / 2 + scrollX) + 'px';
-      sp.style.top = (rr.top + rr.height * 0.4 + scrollY) + 'px';
-      document.body.appendChild(sp);
-      setTimeout(() => sp.remove(), 1400);
-    };
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches || !document.body.animate) return land();
-    const t = document.createElement('div');
-    t.className = 'tomato-fly';
-    t.textContent = '🍅';
-    document.body.appendChild(t);
-    const a = t.animate([
-      { transform: `translate(${x0}px, ${y0}px) scale(.6) rotate(0deg)` },
-      { transform: `translate(${(x0 + x1) / 2}px, ${Math.min(y0, y1) - 140}px) scale(1.5) rotate(220deg)`, offset: 0.5 },
-      { transform: `translate(${x1}px, ${y1}px) scale(1) rotate(420deg)` },
-    ], { duration: 650, easing: 'ease-in' });
-    a.onfinish = () => { t.remove(); land(); };
-    a.oncancel = () => t.remove();
+    // Щит: долетел — «БОЙНЬ!» — и обратно в того, кто кидал, быстрее и с подкруткой.
+    if (cardOf(to)) await fly(cardPoint(from, 0.5), cardPoint(to), { ms: 600 });
+    popAt(to, 'shield-pop', '<div class="s">🛡️</div><div class="b">БОЙНЬ!</div>', 1100);
+    jiggle(to, 'boing');
+    if (to === me()) toast(`🛡️ Помидор от ${nameOf(from)} отскочил обратно!`);
+    await fly(cardPoint(to), cardPoint(from, 0.5), { ms: 520, lift: 220, spin: -900, grow: 1.9 });
+    popAt(from, 'splat', '💥', 1400);
+    jiggle(from, 'shake');
+    if (from === me()) splatScreen(`Помидор отскочил от ${esc(nameOf(to))} — прямо в тебя! 🤡`);
   }
   // Секунды хода тикают прямо в DOM, без перерисовки блока — иначе кнопки под
   // пальцем пересоздавались бы каждую секунду и клики терялись.
@@ -1796,6 +1846,7 @@
       try { spyTick(); } catch (e) { console.error(e); }
       try { spyFlashCheck(); } catch (e) { console.error(e); }
       try { syncSpyPref(); } catch (e) { console.error(e); }
+      try { syncShield(); } catch (e) { console.error(e); }
       render();
     });
   }
