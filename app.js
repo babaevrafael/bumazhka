@@ -319,7 +319,7 @@
     if (!conn || !conn.joined || !session) return;
     const cur = store['p/' + session.pid];
     if (cur && cur.left && !force) return;
-    return publish('p/' + session.pid, { id: session.pid, name: session.name, joinedAt: session.joinedAt });
+    return publish('p/' + session.pid, { id: session.pid, name: session.name, joinedAt: session.joinedAt, v: APP_V });
   }
 
   // live — сообщение пришло только что, а не retained-копия при подписке.
@@ -352,6 +352,11 @@
   // только свой ключ t/<кто кидал> = {counts: {в кого: сколько}, last: {to, id}},
   // поэтому одновременные броски от разных людей не теряются.
   const THINK_MS = 10000;
+  // Версия сайта: у кого старее — помечаем в списке, у кого новее — предлагаем обновиться.
+  const APP_V = 15;
+  const staleV = (p) => p.id !== me() && (p.v || 0) < APP_V;
+  const newerV = () => ordered().some((p) => (p.v || 0) > APP_V);
+  const staleTag = (p) => (staleV(p) ? ' <span class="stale" title="У этого игрока старая версия сайта — пусть обновит страницу">⚠️</span>' : '');
   let turnSince = 0;   // когда (по нашим часам) начался текущий ход
   let myThrowAt = 0;   // когда Я последний раз кидал — у каждого своя перезарядка,
                        // чужие броски мою кнопку не блокируют, кидать можно хоть всем разом
@@ -400,7 +405,8 @@
   function onTomato(from, data, live) {
     const to = data.last && data.last.to;
     if (!live || !to) return; // старые броски (retained) не анимируем
-    setTimeout(() => (data.last.inf ? infinity(from, to, !!data.last.bounce) : splat(from, to, !!data.last.bounce)), 0); // после перерисовки, чтобы карточки были на месте
+    // Бесконечность смотрим и у себя: у кидавшего могла быть старая версия сайта без неё.
+    setTimeout(() => (data.last.inf || infinite(to) ? infinity(from, to, !!data.last.bounce) : splat(from, to, !!data.last.bounce)), 0); // после перерисовки, чтобы карточки были на месте
   }
   function splatScreen(text) {
     const o = document.createElement('div');
@@ -507,7 +513,7 @@
       await anim(t, [j(0, 0), j(2, -1), j(-2, 1), j(1, 2), j(-1, -2), j(2, 1), j(0, 0)], { duration: 900, easing: 'linear' });
       t.remove();
       if (bounce) {
-        popAt(to, 'shield-pop', '<div class="s inf-s">∞</div><div class="b">ОБРАТКА!</div>', 1100);
+        popAt(to, 'shield-pop', '<div class="s inf-s">∞</div>', 1100);
         await fly(s, cardPoint(from, 0.5), { ms: 520, lift: 200, spin: -900, grow: 1.9 });
       } else {
         const f = document.createElement('div');
@@ -1221,6 +1227,7 @@
     watch: () => toggleWatch(me()),
     watchp: (el) => toggleWatch(el.dataset.pid),
     gojo: toggleGojo,
+    reload: () => location.reload(),
     leave: leaveRoom,
     mode: (el) => setMode(el.dataset.mode),
     up: (el) => movePlayer(el.dataset.pid, -1),
@@ -1331,7 +1338,8 @@
         <span class="net" title="${live ? 'онлайн' : 'нет связи…'}"><span class="dot ${live ? 'on' : 'off'}"></span><span class="lbl">${live ? 'онлайн' : 'нет связи…'}</span></span>
         ${themeBtn()}
         <button class="ghost small" data-act="leave">Выйти</button>
-      </div>`];
+      </div>${newerV() ? `
+      <div class="update-bar">Вышла новая версия сайта <button class="small primary" data-act="reload">🔄 Обновить</button></div>` : ''}`];
   }
 
   function viewPlayers() {
@@ -1343,7 +1351,7 @@
       <li class="${p.id === me() ? 'me' : ''} ${isWatcher(p.id) ? 'watcher' : ''}">
         <span class="num">${i + 1}</span>
         <span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span>
-        <span class="pname">${ava(p.id)}${esc(p.name)}${p.id === me() ? ' <span class="muted">(ты)</span>' : ''}${p.id === host ? ' 👑' : ''}${isWatcher(p.id) ? ' <span title="зритель">👀</span>' : ''}</span>${tomBadge(p.id)}
+        <span class="pname">${ava(p.id)}${esc(p.name)}${staleTag(p)}${p.id === me() ? ' <span class="muted">(ты)</span>' : ''}${p.id === host ? ' 👑' : ''}${isWatcher(p.id) ? ' <span title="зритель">👀</span>' : ''}</span>${tomBadge(p.id)}
         ${canEdit ? `
           <button class="icon ${isWatcher(p.id) ? 'on' : ''}" data-act="watchp" data-pid="${p.id}" aria-label="Зритель" title="${isWatcher(p.id) ? 'Вернуть в игру' : 'Сделать зрителем'}">👀</button>
           <button class="icon" data-act="up" data-pid="${p.id}" ${i === 0 ? 'disabled' : ''} aria-label="Выше">↑</button>
@@ -1541,7 +1549,7 @@
     }
     return `
       <div class="pcard ${isMe ? 'me' : ''} ${t === p.id ? 'turn' : ''} ${s ? 'done' : ''} ${infinite(p.id) ? 'inf' : ''}" data-pid="${p.id}">
-        <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span>${ava(p.id)}<span class="nm">${esc(p.name)}</span>${isMe ? '<span class="muted small">(ты)</span>' : ''}${t === p.id ? ' 🎤' : ''}${tomBadge(p.id)}${!isMe && amHost() ? `<button class="icon kick-x" data-act="kick" data-pid="${p.id}" data-ask="1" title="Удалить из игры" aria-label="Удалить из игры">✕</button>` : ''}</div>
+        <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span>${ava(p.id)}<span class="nm">${esc(p.name)}</span>${staleTag(p)}${isMe ? '<span class="muted small">(ты)</span>' : ''}${t === p.id ? ' 🎤' : ''}${tomBadge(p.id)}${!isMe && amHost() ? `<button class="icon kick-x" data-act="kick" data-pid="${p.id}" data-ask="1" title="Удалить из игры" aria-label="Удалить из игры">✕</button>` : ''}</div>
         ${sticky}
         ${meta ? `<div class="meta">${meta}</div>` : ''}
         ${acts ? `<div class="acts">${acts}</div>` : ''}

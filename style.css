@@ -433,3 +433,6 @@ button.aedit { padding: 2px 8px; font-size: 14px; line-height: 1.2; }
 button.gojo-on { border-color: #7aa8ff; color: #9cc0ff; box-shadow: 0 0 12px -2px #8a6cff; }
 @media (prefers-reduced-motion: reduce) { .pcard.inf-pulse, .inf-pop { animation: none; } }
 .shield-pop .inf-s { color: #9cc0ff; font-weight: 900; text-shadow: 0 0 14px #7aa8ff, 0 0 28px #8a6cff; }
+.update-bar { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 10px; padding: 8px 12px;
+  border-radius: 12px; border: 1px solid var(--primary); background: color-mix(in srgb, var(--primary) 12%, transparent); font-weight: 600; }
+.stale { cursor: help; font-size: 13px; }
