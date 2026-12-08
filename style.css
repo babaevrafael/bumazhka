@@ -413,3 +413,23 @@ button.aedit { padding: 2px 8px; font-size: 14px; line-height: 1.2; }
 .mypref-row label.check { font-size: 14px; color: var(--muted); }
 .mypref-row label.check input { width: 18px; height: 18px; }
 .chaos-reveal { font-size: 17px; }
+
+/* ∞ Бесконечность: аватарка, сине-фиолетовое свечение карточки, зависший помидор */
+.ava { width: 26px; height: 26px; border-radius: 50%; object-fit: cover; flex: 0 0 auto; vertical-align: middle;
+  box-shadow: 0 0 0 2px #7aa8ff, 0 0 10px 2px color-mix(in srgb, #8a6cff 70%, transparent); }
+.plist .pname .ava { width: 22px; height: 22px; margin-right: 6px; }
+.pcard.inf { border-color: color-mix(in srgb, #7aa8ff 70%, var(--line));
+  box-shadow: 0 0 0 1px color-mix(in srgb, #7aa8ff 40%, transparent), 0 0 18px -2px color-mix(in srgb, #8a6cff 55%, transparent); }
+.pcard.inf-pulse { animation: infpulse 1.6s ease-out; }
+@keyframes infpulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, #7aa8ff 90%, transparent); }
+  40% { box-shadow: 0 0 0 14px color-mix(in srgb, #8a6cff 30%, transparent), 0 0 40px 6px color-mix(in srgb, #7aa8ff 50%, transparent); }
+  100% { box-shadow: 0 0 0 22px transparent; }
+}
+.inf-pop { position: absolute; transform: translate(-50%, -50%); pointer-events: none; z-index: 45; font-size: 72px; font-weight: 900; line-height: 1;
+  color: #9cc0ff; text-shadow: 0 0 14px #7aa8ff, 0 0 28px #8a6cff; animation: infpop 1.5s ease-out forwards; }
+@keyframes infpop { 0% { opacity: 0; transform: translate(-50%, -50%) scale(.4); } 25% { opacity: 1; transform: translate(-50%, -50%) scale(1.15); }
+  70% { opacity: .9; transform: translate(-50%, -60%) scale(1); } 100% { opacity: 0; transform: translate(-50%, -80%) scale(1.3); } }
+button.gojo-on { border-color: #7aa8ff; color: #9cc0ff; box-shadow: 0 0 12px -2px #8a6cff; }
+@media (prefers-reduced-motion: reduce) { .pcard.inf-pulse, .inf-pop { animation: none; } }
+.shield-pop .inf-s { color: #9cc0ff; font-weight: 900; text-shadow: 0 0 14px #7aa8ff, 0 0 28px #8a6cff; }

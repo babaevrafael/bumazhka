@@ -45,11 +45,14 @@
 
   // Помидорный щит: включается секретной ссылкой ?shield=on (выключается ?shield=off),
   // запоминается на устройстве. Помидоры, брошенные в его хозяина, отскакивают в кидавшего.
+  // Так же ?gojo=on открывает на устройстве кнопку «∞ Бесконечность» (аватарка Годжо,
+  // помидоры зависают в воздухе, не долетая); ?gojo=off убирает кнопку.
   (() => {
     const q = new URLSearchParams(location.search);
-    if (!q.has('shield')) return;
-    ls.set('bmzk:shield', q.get('shield') !== 'off');
-    q.delete('shield');
+    if (!q.has('shield') && !q.has('gojo')) return;
+    if (q.has('shield')) ls.set('bmzk:shield', q.get('shield') !== 'off');
+    if (q.has('gojo')) { const on = q.get('gojo') !== 'off'; ls.set('bmzk:gojokey', on); ls.set('bmzk:gojo', on); }
+    q.delete('shield'); q.delete('gojo');
     const rest = q.toString();
     history.replaceState(null, '', location.pathname + (rest ? '?' + rest : '') + location.hash);
   })();
@@ -365,21 +368,39 @@
     const cur = store['sh/' + me()];
     if (!!(cur && cur.on) !== want && (want || cur)) publish('sh/' + me(), { on: want });
   }
+  const infinite = (pid) => { const x = store['g/' + pid]; return !!(x && x.on); };
+  const gojoKey = () => !!ls.get('bmzk:gojokey', false);
+  function syncGojo() {
+    if (!conn || !conn.joined || !session) return;
+    const want = gojoKey() && !!ls.get('bmzk:gojo', false);
+    const cur = store['g/' + me()];
+    if (!!(cur && cur.on) !== want && (want || cur)) publish('g/' + me(), { on: want });
+  }
+  function toggleGojo() {
+    if (!gojoKey()) return;
+    const on = !ls.get('bmzk:gojo', false);
+    ls.set('bmzk:gojo', on);
+    syncGojo();
+    toast(on ? '∞ Бесконечность включена' : 'Бесконечность выключена');
+    render();
+  }
+  const ava = (pid) => infinite(pid) ? '<img class="ava" src="gojo.jpg" alt="" title="∞ Бесконечность" draggable="false">' : '';
   function throwTomato(pid) {
     if (!pid || pid === me() || pid !== turnPid() || gstate().phase !== 'game') return;
     if (Date.now() - throwReadySince() < THINK_MS) return;
     myThrowAt = Date.now();
     const bounce = shielded(pid); // отскочит — засчитываем самому кидавшему
+    const inf = infinite(pid);    // Бесконечность: не долетает — не засчитываем никому (если нет щита)
     const cur = store['t/' + me()] || {};
     const counts = { ...(cur.counts || {}) };
-    const hit = bounce ? me() : pid;
-    counts[hit] = (counts[hit] || 0) + 1;
-    publish('t/' + me(), { counts, last: { to: pid, id: uid(6), bounce } });
+    const hit = bounce ? me() : inf ? null : pid;
+    if (hit) counts[hit] = (counts[hit] || 0) + 1;
+    publish('t/' + me(), { counts, last: { to: pid, id: uid(6), bounce, inf } });
   }
   function onTomato(from, data, live) {
     const to = data.last && data.last.to;
     if (!live || !to) return; // старые броски (retained) не анимируем
-    setTimeout(() => splat(from, to, !!data.last.bounce), 0); // после перерисовки, чтобы карточки были на месте
+    setTimeout(() => (data.last.inf ? infinity(from, to, !!data.last.bounce) : splat(from, to, !!data.last.bounce)), 0); // после перерисовки, чтобы карточки были на месте
   }
   function splatScreen(text) {
     const o = document.createElement('div');
@@ -451,6 +472,60 @@
     popAt(from, 'splat', '💥', 1400);
     jiggle(from, 'shake');
     if (from === me()) splatScreen(`Помидор отскочил от ${esc(nameOf(to))} — прямо в тебя! 🤡`);
+  }
+  // Бесконечность: помидор тормозит, не долетев, дрожит в воздухе у самой карточки
+  // и падает. Если у хозяина ещё и щит — после зависания летит обратно в кидавшего.
+  function anim(el, frames, opts) {
+    return new Promise((done) => {
+      const safety = setTimeout(done, opts.duration + 400);
+      const an = el.animate(frames, { fill: 'forwards', ...opts });
+      an.onfinish = an.oncancel = () => { clearTimeout(safety); done(); };
+    });
+  }
+  async function infinity(from, to, bounce) {
+    const toName = esc(nameOf(to));
+    if (to === me()) toast(bounce ? `∞ Помидор от ${nameOf(from)} завис — и полетел обратно!` : `∞ Помидор от ${nameOf(from)} не долетел. Бесконечность!`);
+    jiggle(to, 'inf-pulse');
+    const a = cardPoint(from, 0.5), b = cardPoint(to);
+    if (!reduced() && !document.hidden && b.c) {
+      const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+      const gap = Math.min(90, d * 0.45);
+      const s = { x: b.x - dx / d * gap, y: b.y - dy / d * gap };
+      const t = document.createElement('div');
+      t.className = 'tomato-fly';
+      t.textContent = '🍅';
+      document.body.appendChild(t);
+      const at = (p, sc, r) => `translate(${p.x}px, ${p.y}px) scale(${sc}) rotate(${r}deg)`;
+      // Подлетает всё медленнее и медленнее — бесконечно делим расстояние пополам.
+      await anim(t, [
+        { transform: at(a, 0.6, 0) },
+        { transform: at({ x: (a.x + s.x) / 2, y: Math.min(a.y, s.y) - 60 }, 1.3, 240), offset: 0.35 },
+        { transform: at(s, 1.2, 330) },
+      ], { duration: 1000, easing: 'cubic-bezier(.15,.9,.1,1)' });
+      popAt(to, 'inf-pop', '∞', 1500);
+      const j = (x, y) => ({ transform: at({ x: s.x + x, y: s.y + y }, 1.2, 330) });
+      await anim(t, [j(0, 0), j(2, -1), j(-2, 1), j(1, 2), j(-1, -2), j(2, 1), j(0, 0)], { duration: 900, easing: 'linear' });
+      t.remove();
+      if (bounce) {
+        popAt(to, 'shield-pop', '<div class="s inf-s">∞</div><div class="b">ОБРАТКА!</div>', 1100);
+        await fly(s, cardPoint(from, 0.5), { ms: 520, lift: 200, spin: -900, grow: 1.9 });
+      } else {
+        const f = document.createElement('div');
+        f.className = 'tomato-fly';
+        f.textContent = '🍅';
+        document.body.appendChild(f);
+        await anim(f, [
+          { transform: at(s, 1.2, 330), opacity: 1 },
+          { transform: at({ x: s.x + 10, y: s.y + 140 }, 0.8, 420), opacity: 0 },
+        ], { duration: 650, easing: 'ease-in' });
+        f.remove();
+      }
+    }
+    if (bounce) {
+      popAt(from, 'splat', '💥', 1400);
+      jiggle(from, 'shake');
+      if (from === me()) splatScreen(`Помидор завис перед ${toName} и полетел обратно — прямо в тебя! 🤡`);
+    } else if (from === me()) toast(`∞ Помидор не долетел до ${nameOf(to)} — Бесконечность`);
   }
   // Секунды хода тикают прямо в DOM, без перерисовки блока — иначе кнопки под
   // пальцем пересоздавались бы каждую секунду и клики терялись.
@@ -1145,6 +1220,7 @@
     device: shareDevice,
     watch: () => toggleWatch(me()),
     watchp: (el) => toggleWatch(el.dataset.pid),
+    gojo: toggleGojo,
     leave: leaveRoom,
     mode: (el) => setMode(el.dataset.mode),
     up: (el) => movePlayer(el.dataset.pid, -1),
@@ -1267,7 +1343,7 @@
       <li class="${p.id === me() ? 'me' : ''} ${isWatcher(p.id) ? 'watcher' : ''}">
         <span class="num">${i + 1}</span>
         <span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span>
-        <span class="pname">${esc(p.name)}${p.id === me() ? ' <span class="muted">(ты)</span>' : ''}${p.id === host ? ' 👑' : ''}${isWatcher(p.id) ? ' <span title="зритель">👀</span>' : ''}</span>${tomBadge(p.id)}
+        <span class="pname">${ava(p.id)}${esc(p.name)}${p.id === me() ? ' <span class="muted">(ты)</span>' : ''}${p.id === host ? ' 👑' : ''}${isWatcher(p.id) ? ' <span title="зритель">👀</span>' : ''}</span>${tomBadge(p.id)}
         ${canEdit ? `
           <button class="icon ${isWatcher(p.id) ? 'on' : ''}" data-act="watchp" data-pid="${p.id}" aria-label="Зритель" title="${isWatcher(p.id) ? 'Вернуть в игру' : 'Сделать зрителем'}">👀</button>
           <button class="icon" data-act="up" data-pid="${p.id}" ${i === 0 ? 'disabled' : ''} aria-label="Выше">↑</button>
@@ -1464,8 +1540,8 @@
       acts = `<button class="small tomato-btn" data-act="tomato" data-pid="${p.id}" data-since="${throwReadySince()}" title="Бросить помидор" hidden>🍅 Бросить</button>` + acts;
     }
     return `
-      <div class="pcard ${isMe ? 'me' : ''} ${t === p.id ? 'turn' : ''} ${s ? 'done' : ''}" data-pid="${p.id}">
-        <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span><span class="nm">${esc(p.name)}</span>${isMe ? '<span class="muted small">(ты)</span>' : ''}${t === p.id ? ' 🎤' : ''}${tomBadge(p.id)}${!isMe && amHost() ? `<button class="icon kick-x" data-act="kick" data-pid="${p.id}" data-ask="1" title="Удалить из игры" aria-label="Удалить из игры">✕</button>` : ''}</div>
+      <div class="pcard ${isMe ? 'me' : ''} ${t === p.id ? 'turn' : ''} ${s ? 'done' : ''} ${infinite(p.id) ? 'inf' : ''}" data-pid="${p.id}">
+        <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span>${ava(p.id)}<span class="nm">${esc(p.name)}</span>${isMe ? '<span class="muted small">(ты)</span>' : ''}${t === p.id ? ' 🎤' : ''}${tomBadge(p.id)}${!isMe && amHost() ? `<button class="icon kick-x" data-act="kick" data-pid="${p.id}" data-ask="1" title="Удалить из игры" aria-label="Удалить из игры">✕</button>` : ''}</div>
         ${sticky}
         ${meta ? `<div class="meta">${meta}</div>` : ''}
         ${acts ? `<div class="acts">${acts}</div>` : ''}
@@ -1807,8 +1883,8 @@
             <button class="small ghost" data-act="aeditCancel" title="Отмена">✕</button>
           </div>` : '';
       return `
-        <div class="pcard spycard ${isMe ? 'me' : ''} ${talking ? 'turn' : ''} ${out ? 'out' : ''}" data-pid="${id}">
-          <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span><span class="nm">${esc(p.name)}</span>${isMe ? '<span class="muted small">(ты)</span>' : ''}${talking ? ' 🎤' : ''}</div>
+        <div class="pcard spycard ${isMe ? 'me' : ''} ${talking ? 'turn' : ''} ${out ? 'out' : ''} ${infinite(id) ? 'inf' : ''}" data-pid="${id}">
+          <div class="head"><span class="dot ${dotClass(p)}" title="${dotTitle(p)}"></span>${ava(id)}<span class="nm">${esc(p.name)}</span>${isMe ? '<span class="muted small">(ты)</span>' : ''}${talking ? ' 🎤' : ''}</div>
           <div class="assocs">${as}</div>${editRow}
           ${badges ? `<div class="acts">${badges}</div>` : ''}
         </div>`;
@@ -1839,6 +1915,7 @@
     else if (gameOf() === 'spy') out.push(viewPlayers(), viewGamePick(), viewSpySetup(), viewScores(), viewSpyRules());
     else out.push(viewPlayers(), viewGamePick(), viewMode(), viewRules());
     out.push(['device', `<div class="device-row">
+      ${gojoKey() ? `<button class="small ghost ${infinite(me()) ? 'gojo-on' : ''}" data-act="gojo">${infinite(me()) ? '∞ Бесконечность: вкл' : '∞ Бесконечность: выкл'}</button>` : ''}
       <button class="small ghost ${isWatcher(me()) ? 'watch-on' : ''}" data-act="watch">${isWatcher(me()) ? '🎮 Вернуться в игру' : '👀 Стать зрителем'}</button>
       <button class="small ghost" data-act="device">📱 Продолжить на другом устройстве</button></div>`]);
     return out.filter(Boolean);
@@ -1889,6 +1966,7 @@
       try { spyFlashCheck(); } catch (e) { console.error(e); }
       try { syncSpyPref(); } catch (e) { console.error(e); }
       try { syncShield(); } catch (e) { console.error(e); }
+      try { syncGojo(); } catch (e) { console.error(e); }
       render();
     });
   }
