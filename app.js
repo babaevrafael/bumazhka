@@ -1529,6 +1529,17 @@
       </section>`];
   }
 
+  // Та же личная галочка, но во время раунда — компактной строкой. Действует со следующего раунда.
+  function viewSpyPref() {
+    if (isWatcher(me())) return null;
+    const on = !!ls.get('bmzk:spymore', false);
+    return ['spypref', `
+      <div class="mypref-row">
+        <label class="check"><input type="checkbox" data-act="spymore" ${on ? 'checked' : ''}> 🕵️ Хочу чаще быть шпионом</label>
+        <span class="muted small">видишь только ты · со следующего раунда</span>
+      </div>`];
+  }
+
   function viewSpyRules() {
     return ['spyrules', `
       <section class="card">
@@ -1793,7 +1804,7 @@
     const st = gstate();
     const out = [viewHeader()];
     if (st.phase === 'game') out.push(viewTask(), viewProgress(), viewTurn(), viewBoard(), viewNotes(), viewHostControls());
-    else if (st.phase === 'spy' && spyRound()) out.push(viewSpyCard(), viewSpyMe(), viewSpyStatus(), viewSpyBoard(), viewScores(), viewSpyHost());
+    else if (st.phase === 'spy' && spyRound()) out.push(viewSpyCard(), viewSpyMe(), viewSpyStatus(), viewSpyBoard(), viewScores(), viewSpyPref(), viewSpyHost());
     else if (gameOf() === 'spy') out.push(viewPlayers(), viewGamePick(), viewSpySetup(), viewScores(), viewSpyRules());
     else out.push(viewPlayers(), viewGamePick(), viewMode(), viewRules());
     out.push(['device', `<div class="device-row">
