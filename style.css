@@ -412,3 +412,4 @@ button.aedit { padding: 2px 8px; font-size: 14px; line-height: 1.2; }
 .mypref-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 12px; padding: 0 4px; }
 .mypref-row label.check { font-size: 14px; color: var(--muted); }
 .mypref-row label.check input { width: 18px; height: 18px; }
+.chaos-reveal { font-size: 17px; }

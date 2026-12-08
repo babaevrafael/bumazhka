@@ -843,7 +843,7 @@
   const SPY = window.SPY_WORDS || {};
   const SPY_THEMES = Object.keys(SPY);
   const gameOf = () => gstate().game || 'paper';
-  const spyCfg = () => ({ theme: 'any', spies: 1, hint: true, hide: false, ...(gstate().spyCfg || {}) });
+  const spyCfg = () => ({ theme: 'any', spies: 1, hint: true, hide: false, chaos: true, ...(gstate().spyCfg || {}) });
   const randInt = (n) => crypto.getRandomValues(new Uint32Array(1))[0] % n;
   function spyRound() { const s = store.spy; return gstate().phase === 'spy' && s && s.round === gstate().round ? s : null; }
   function spyAlive(sp = spyRound()) { return sp ? sp.order.filter((id) => pById(id) && !sp.out.includes(id)) : []; }
@@ -893,16 +893,22 @@
     const cands = cfg.theme === 'custom' ? parts.filter((id) => id !== me()) : parts;
     const n = Math.max(1, Math.min(cfg.spies, Math.floor((parts.length - 1) / 2)));
     const spyLog = score.spyLog || Object.keys(score.hist || {}).map(Number).sort((x, y) => x - y).map((r) => score.hist[r].spies || []);
-    const spies = pickSpies(cands, n, spyLog, (id) => !!(store['x/' + id] && store['x/' + id].more));
+    // Хаос-раунд (5%): шпионы все, кроме одного. Своё слово знает хост — он и будет этим одним.
+    const chaos = !!cfg.chaos && randInt(100) < CHAOS_PCT;
+    const lone = chaos ? (cfg.theme === 'custom' ? me() : parts[randInt(parts.length)]) : null;
+    const spies = chaos ? parts.filter((id) => id !== lone)
+      : pickSpies(cands, n, spyLog, (id) => !!(store['x/' + id] && store['x/' + id].more));
     const st = gstate();
     const round = (st.round || 0) + 1;
     const first = parts[randInt(parts.length)];
     drafts.spyword = ''; drafts.assoc = ''; drafts.spyguess = ''; ui.spyGuessing = false;
     publish('state', { ...st, phase: 'spy', round, order: ordered().map((p) => p.id), hostId: st.hostId || me() });
-    publish('spy', { round, word, theme, hint: !!cfg.hint, hide: !!cfg.hide, spies, order: parts, first, phase: 'talk', out: [], vr: 1, last: null, winner: null });
+    publish('spy', { round, word, theme, hint: !!cfg.hint, hide: !!cfg.hide, spies, order: parts, first, phase: 'talk', out: [], vr: 1, last: null, winner: null, chaos, lone });
     publish('turn', { round, pid: first, c: 1 });
-    publish('score', { ...score, recent: [...(score.recent || []), word].slice(-60), spyLog: [...spyLog, spies].slice(-20) });
+    publish('score', { ...score, recent: [...(score.recent || []), word].slice(-60), spyLog: [...spyLog, chaos ? [] : spies].slice(-20) });
   }
+
+  const CHAOS_PCT = 5;
 
   // Шпион случайный, но с памятью: кто был шпионом в прошлом раунде — шанс в 4 раза
   // меньше, позапрошлом — в 2 раза, и т.д. В ноль не опускаем, чтобы по истории
@@ -1022,7 +1028,9 @@
   function spyFinish(sp, winner, reason, guess = null, guesser = null) {
     publish('spy', { ...sp, phase: 'over', winner, reason, guess, guesser });
     const score = store.score || { hist: {}, recent: [] };
-    publish('score', { ...score, hist: { ...(score.hist || {}), [sp.round]: { winner, spies: sp.spies, players: sp.order } } });
+    const h = { winner, spies: sp.spies, players: sp.order };
+    if (sp.chaos) Object.assign(h, { chaos: true, lone: sp.lone, guesser: winner === 'spies' && guesser ? guesser : null });
+    publish('score', { ...score, hist: { ...(score.hist || {}), [sp.round]: h } });
   }
 
   function spyTally(sp) {
@@ -1041,6 +1049,8 @@
     }
     const x = top[0];
     const sp2 = { ...sp, out: [...sp.out, x], last: { pid: x, spy: sp.spies.includes(x), votes } };
+    // Хаос: первое решающее голосование заканчивает раунд.
+    if (sp.chaos) { spyFinish(sp2, x === sp.lone ? 'spies' : 'civ', x === sp.lone ? 'chaos-caught' : 'chaos-survived'); return; }
     const al2 = al.filter((id) => id !== x);
     const spiesLeft = sp.spies.filter((id) => al2.includes(id));
     if (sp.spies.includes(x) && !spiesLeft.length) { publish('spy', { ...sp2, phase: 'guess', caught: x }); return; }
@@ -1062,6 +1072,7 @@
       else if (!pById(sp.caught)) spyFinish(sp, 'civ', 'caught');
       return;
     }
+    if (sp.chaos && !al.includes(sp.lone)) { spyFinish(sp, 'spies', 'chaos-loneleft'); return; }
     const spiesAlive = sp.spies.filter((id) => al.includes(id));
     if (!spiesAlive.length) { spyFinish(sp, 'civ', 'spyleft'); return; }
     for (const id of spiesAlive) {
@@ -1084,6 +1095,15 @@
   function spyScores() {
     const pts = {};
     for (const h of Object.values((store.score && store.score.hist) || {})) {
+      // Хаос: знавший слово +3, если его не выгнали; выгнали — шпионам по +1; угадавший слово шпион +3.
+      if (h.chaos) {
+        const add = (id, n) => { pts[id] = (pts[id] || 0) + n; };
+        (h.players || []).forEach((id) => add(id, 0));
+        if (h.winner === 'civ') add(h.lone, 3);
+        else if (h.guesser) add(h.guesser, 3);
+        else (h.spies || []).forEach((id) => add(id, 1));
+        continue;
+      }
       for (const id of h.players || []) {
         const spy = (h.spies || []).includes(id);
         pts[id] = (pts[id] || 0) + (h.winner === 'spies' && spy ? 3 : h.winner === 'civ' && !spy ? 1 : 0);
@@ -1136,6 +1156,7 @@
     spyn: (el) => setSpyCfg({ spies: +el.dataset.n }),
     spyhint: (el) => setSpyCfg({ hint: !!el.checked }),
     spyhide: (el) => setSpyCfg({ hide: !!el.checked }),
+    spychaos: (el) => setSpyCfg({ chaos: !!el.checked }),
     spymore: (el) => { ls.set('bmzk:spymore', !!el.checked); syncSpyPref(); render(); },
     spass: (el) => spyPass(el.dataset.pid || ''),
     svote: spyStartVote,
@@ -1518,6 +1539,7 @@
           <button data-act="spyn" data-n="2" class="${cfg.spies === 2 ? 'on' : ''}" ${dis}>🕵️🕵️ Два<span class="sub">от 5 игроков</span></button>
         </div>
         <label class="check"><input type="checkbox" data-act="spyhint" ${cfg.hint ? 'checked' : ''} ${dis}> Шпион знает тему (так ему проще не спалиться)</label>
+        <label class="check"><input type="checkbox" data-act="spychaos" ${cfg.chaos ? 'checked' : ''} ${dis}> 🤯 Хаос-раунды: изредка (5%) шпионы все, кроме одного — и никто об этом не знает</label>
         <label class="check"><input type="checkbox" data-act="spyhide" ${cfg.hide ? 'checked' : ''} ${dis}> Прятать карточку — открывать, только пока держишь (если сидите рядом и видите экраны друг друга)</label>
         <div class="mypref">
           <label class="check"><input type="checkbox" data-act="spymore" ${ls.get('bmzk:spymore', false) ? 'checked' : ''}> 🕵️ Хочу чаще быть шпионом</label>
@@ -1553,6 +1575,7 @@
             <li>Выбили не того — играем дальше. Шпионы побеждают, если их останется столько же, сколько остальных.</li>
             <li>Поймали последнего шпиона — у него последний шанс назвать слово. Угадал — победа за ним. Ещё шпион может в любой момент нажать «Я знаю слово!», но если ошибётся — проиграет.</li>
             <li>Очки: шпиону за победу +3, остальным за победу +1.</li>
+            <li>🤯 Изредка (5%) бывает хаос-раунд: шпионы все, кроме одного, и никто не знает, что их много. Раунд решает первое голосование: выгнали того, кто знал слово, — шпионам по +1; выгнали шпиона — знавшему +3.</li>
           </ol>
         </details>
       </section>`];
@@ -1644,14 +1667,19 @@
       const many = sp.spies.length > 1;
       const g = sp.guess ? `«${esc(sp.guess)}»` : '';
       const who = sp.guesser ? esc(nameOf(sp.guesser)) : 'Шпион';
-      const reason = {
+      let reason = {
         early: `${who} назвал(а) слово ${g} — в точку!`,
         wrongguess: `${who} рискнул(а) назвать слово ${g} — мимо.`,
         lastguess: `Шпиона вычислили, но он(а) угадал(а) слово: ${g}.`,
         caught: `Шпиона вычислили, а слово он(а) не угадал(а)${g ? `: ${g}` : ''}.`,
         outnumber: 'Шпионов осталось столько же, сколько остальных.',
         spyleft: 'Шпион вышел из игры.',
+        'chaos-caught': `Выгнали единственного, кто знал слово, — это <b>${esc(nameOf(sp.lone))}</b>. Шпионам по +1!`,
+        'chaos-survived': `Выгнали шпиона, а <b>${esc(nameOf(sp.lone))}</b> выстоял(а) и получает +3!`,
+        'chaos-loneleft': `${esc(nameOf(sp.lone))} вышел(ла) из игры.`,
       }[sp.reason] || '';
+      if (sp.chaos && sp.reason === 'early') reason += ' Только он(а) получает +3.';
+      if (sp.chaos && sp.reason === 'wrongguess') reason += ` Победа: <b>${esc(nameOf(sp.lone))}</b> +3.`;
       const canGrant = host && sp.guess && (sp.reason === 'caught' || sp.reason === 'wrongguess');
       const guessed = sp.reason === 'early' || sp.reason === 'lastguess';
       const guessRes = sp.guess
@@ -1659,10 +1687,13 @@
         : '';
       return ['spystatus', `
         <section class="card banner ${sp.winner === 'spies' ? 'spywin' : 'civwin'}">
-          <h2>${sp.winner === 'spies' ? `🕵️ ${many ? 'Победили шпионы' : 'Победил шпион'}!` : `🎉 ${many ? 'Шпионов поймали' : 'Шпиона поймали'}!`}</h2>
+          ${sp.chaos
+            ? `<h2>🤯 Это был хаос-раунд!</h2>
+               <p class="chaos-reveal">Шпионами были все, кроме одного: <b>${esc(nameOf(sp.lone))}</b> — только он(а) знал(а) слово.</p>`
+            : `<h2>${sp.winner === 'spies' ? `🕵️ ${many ? 'Победили шпионы' : 'Победил шпион'}!` : `🎉 ${many ? 'Шпионов поймали' : 'Шпиона поймали'}!`}</h2>`}
           ${guessRes}
           <p>Слово: <b>${esc(sp.word)}</b> <span class="small">(${themeLine(sp)})</span></p>
-          <p>${many ? 'Шпионы' : 'Шпион'}: ${spiesTxt}</p>
+          ${sp.chaos ? '' : `<p>${many ? 'Шпионы' : 'Шпион'}: ${spiesTxt}</p>`}
           <p class="small">${reason}</p>
           ${sp.last && sp.last.votes ? `<p class="small">Голоса: ${voteSummary(sp.last.votes)}</p>` : ''}
           ${canGrant ? askBtn({ act: 'sgrant', cls: 'small', label: `Засчитать ${g} — это и есть слово`, q: 'Засчитать шпиону угаданное слово?', yes: 'Засчитать' }) : ''}
